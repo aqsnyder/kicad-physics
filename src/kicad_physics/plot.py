@@ -838,3 +838,83 @@ def impedance(board, result, drawn, path):
                fontsize=8.5, labelcolor=INK2, handlelength=1.8, columnspacing=1.6)
     fig.savefig(path, facecolor=SURFACE)
     return path
+
+
+@_styled
+def clearance(board, copper, result, path):
+    """Draw the clearance check: a panel per copper layer that carries a net with a voltage, with those
+    nets' copper picked out, the other copper behind it, and the places that are too close numbered as in
+    the table. Saved as a PNG; returns None when there is nothing to draw."""
+    from matplotlib import patheffects
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    given = {r["net"] for r in result["nets"]}
+    layers = []
+    for layer in board.copper:
+        mine, rest = [], []
+        for net in copper.nets() + [""]:
+            lc = copper.layer(net, layer)
+            (mine if net in given else rest).extend([lc.union(), _solid(lc)])
+        mine = clean(shapely.unary_union(mine))
+        if not mine.is_empty:
+            layers.append((layer, mine, clean(shapely.unary_union(rest))))
+    if not layers:
+        return None
+    xs = [p[0] for pts in board.edge for p in pts] or [v for _, a, b in layers for v in a.bounds[0::2]]
+    ys = [p[1] for pts in board.edge for p in pts] or [v for _, a, b in layers for v in a.bounds[1::2]]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    pad = 0.03 * max(x1 - x0, y1 - y0)
+    x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
+    fig, axes, down, left, ncol = _panels(len(layers), (y1 - y0) / (x1 - x0), head=1.0, foot=0.85,
+                                          ncol=min(len(layers), 2))
+    halo = [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]
+    for k, (layer, mine, rest) in enumerate(layers):
+        ax = axes[k]
+        _draw(ax, rest, facecolor=IDLE, zorder=1)
+        _draw(ax, mine, facecolor=NET_COLOURS[0], zorder=2)
+        for pts in board.edge:
+            ax.plot([p[0] for p in pts], [p[1] for p in pts], color=INK2, linewidth=0.7, zorder=3)
+        per_pt = (x1 - x0) / (ax.get_position().width * fig.get_figwidth() * 72)
+        taken = []
+        for f in result["findings"]:
+            if f["layer"] != layer:
+                continue
+            colour = "#f47230" if f["accepted"] else CRITICAL
+            ax.plot([f["x"]], [f["y"]], marker="o", markersize=9, markerfacecolor="none", markeredgecolor=colour,
+                    markeredgewidth=1.6, zorder=6)
+            text = str(f["n"])
+            w, h = 0.62 * 8.5 * len(text) * per_pt, 1.2 * 8.5 * per_pt
+            cx, cy = f["x"] + 6 * per_pt + w / 2, f["y"] - 6 * per_pt - h / 2
+            for _ in range(12):                     # a number that would sit on another moves up and along
+                if not any(abs(cx - tx) < (w + tw) / 2 and abs(cy - ty) < (h + th) / 2 for tx, ty, tw, th in taken):
+                    break
+                cx, cy = cx + 0.35 * w, cy - 0.8 * h
+            taken.append((cx, cy, w, h))
+            ax.text(cx, cy, text, fontsize=8.5, color=INK, weight="bold", ha="center", va="center", path_effects=halo,
+                    zorder=7, clip_on=True)
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y1, y0)                         # y runs down, as in KiCad
+        _frame(ax, layer, ylabel=k % ncol == 0)
+    fig.text(left, down(0.32), "Clearance by voltage", fontsize=13, color=INK, weight="bold", va="center")
+    n = result["listed"]
+    volts = sorted({r["volts"] for r in result["nets"]})
+    sub = fig.text(left, down(0.64), f"{len(given)} net{'s' if len(given) != 1 else ''} with a voltage ("
+                   + (f"{volts[0]:g} V" if len(volts) == 1 else f"{volts[0]:g} to {volts[-1]:g} V") + ")     "
+                   + (f"{n} place{'s' if n != 1 else ''} closer than {result['standard']} asks" if n else
+                      f"spaced as {result['standard']} asks"), fontsize=10.5, color=INK, va="center")
+    fig.canvas.draw()
+    right = sub.get_window_extent().x1 / fig.bbox.width
+    fig.text(right + 0.012, down(0.64), "✗ too close" if n else "✓ far enough", fontsize=10, weight="bold", color=SURFACE,
+             va="center", bbox=dict(boxstyle="round,pad=0.3", facecolor=CRITICAL if n else GOOD, edgecolor="none"))
+    keys = [Patch(facecolor=NET_COLOURS[0], label="copper of the nets with a voltage"), Patch(facecolor=IDLE, label="other copper")]
+    if any(not f["accepted"] for f in result["findings"]):
+        keys.append(Line2D([], [], linestyle="none", marker="o", markersize=8, markerfacecolor="none",
+                           markeredgecolor=CRITICAL, markeredgewidth=1.6, label="too close, with its number"))
+    if any(f["accepted"] for f in result["findings"]):
+        keys.append(Line2D([], [], linestyle="none", marker="o", markersize=8, markerfacecolor="none",
+                           markeredgecolor="#f47230", markeredgewidth=1.6, label="too close, accepted"))
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0), ncol=len(keys), frameon=False,
+               fontsize=8.5, labelcolor=INK2)
+    fig.savefig(path, facecolor=SURFACE)
+    return path

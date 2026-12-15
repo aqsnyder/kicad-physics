@@ -185,6 +185,29 @@ the width that would meet the target on its longest off-target stretch; change t
 stack-up with the fab, and run it again. Without `ohm` a line is listed and never fails, which is
 the way to see what a board has before deciding what it should have.
 
+## Giving the nets their voltages
+
+A `[clearance]` table gives the voltage of each net that is not near 0 V: `volts = { "VBUS*" = 60,
+"/drive/GATE_?" = 12 }`, by name or pattern. Take each from the schematic and the parts' data sheets
+as the highest the net sees against ground, DC or AC peak, ringing included; every net not named is
+at 0 V. `kicad-physics clearance BOARD.kicad_pcb` then measures the gap from those nets' copper to
+all copper at another voltage, on every layer, and holds it against IPC-2221B's table 6-1: `B1`
+inside the board, `B4` under solder mask, `A6` at a pad, which is open copper. Set `coated = false`
+for a board with no solder mask, `conformal = true` when the assembly is coated, and `altitude_m`
+when it is used above 3050 m.
+
+Each row of the second table is one place that is too close, with its board coordinates. Move the
+copper, or widen the gap in the layout and run again. Where both are pads of one part the package
+sets the gap: a larger package or a coating changes it; `accept = ["REF"]` records that you looked
+at the part's rating and live with it. Nothing else can be accepted, so the check passes only when
+the layout is right.
+
+The record's `clearance.kicad_dru` holds the same demands as KiCad custom rules. Paste them below
+the project's own rules (Board Setup, Custom Rules), refill the zones, and KiCad's DRC and router
+keep to them. No rule is written for a spacing at or below the project's largest net class
+clearance, because a custom rule would loosen that; the check measures those gaps all the same.
+This is not a safety standard's creepage: mains and touchable parts need the product's standard.
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -207,6 +230,8 @@ key changes meaning or goes away.
 | `returns_since` | `new[]` and `gone[]`: places listed now and not in the record before, and the other way round, by `kind`, `net` and `layer` |
 | `impedance[]` | one entry per line: `name`, `status` (`ok`, `over`, `error` with `detail`), `kind` (`single`, `pair`), `nets`, `target_ohm`, `tolerance_pct`, `ohm` (of the cross-section most of it has; differential for a pair; null with no plane), `low_ohm`, `high_ohm`, `length_mm`, `off_mm` and `allowed_mm` (with a target), `no_plane_mm`, `at_holes_mm` (track ends in the clearance round the line's own vias, not judged), `vias`, `delay_ps`, `net_mm`, `skew_mm` and `skew_ps` (a pair), `fit` (`row`, `width_mm`: the width that would meet the target there), `rows[]` (`n`, `layer`, `planes[]` (`layer`, `net`, `side`, `mm`), `width_mm`, `gap_mm` (null where a pair runs apart), `pour_mm`, `length_mm`, `ohm`, `er_eff`, `ps_mm`, `off_pct`, `on_target`), `notes[]`, `plot` |
 | `impedance_since` | per line `change` (`same`, `moved`, `new`) with `was_ohm` and `was_status` |
+| `clearance` | `status` (`ok`, `under`, `error` with `detail`), `standard`, `nets[]` (`net`, `volts`, `status`, `under`: places too close and not accepted, `looked_mm`: how far round its copper was searched, `closest`: the place with the least room to spare, with `to`, `volts`, `layer`, `rule`, `mm`, `need_mm`, `between`, `x`, `y`), `findings[]` (`n`, `a` and `b`: the two nets, an empty name for copper with no net, `volts` between them, `layer`, `rule`: the column of the table, `mm`, `need_mm`, `margin_mm`, `between`: what the two pieces are, `x`, `y`, `same_part`, `accepted`), `listed`, `accepted`, `settings` (`coated`, `conformal`, `altitude_m`, `rules_above_mm`, `rules_from`), `rules` (the text of `clearance.kicad_dru`), `notes[]`, `plot` |
+| `clearance_since` | `new[]` and `gone[]`: places too close now and not in the record before, and the other way round, by `a`, `b`, `layer` and `rule` |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
 `report.md` is the same record as text. Each loop has a PNG that shows the copper the model used,
@@ -244,6 +269,11 @@ The return-path screen judges the copper's shape and nothing else. It does not k
 fast, it counts a plane only on the next copper layer up or down, and its thresholds are judgement.
 A clean screen does not make a board quiet, and a listed row is a place to look, not a fault.
 
+A clearance is a gap between two shapes on one layer, held against IPC-2221B's general table for the
+voltages you gave. It is as right as those voltages are. It does not judge spacing through the
+laminate, slots, the board's edge or the parts' bodies, it takes a via as covered like a track, and
+it is not a safety standard's creepage and clearance.
+
 No result here has been checked on a bench for your board: compare layouts of the same loop or rail
 with it, and treat the absolute value as an estimate.
 
@@ -257,6 +287,6 @@ with it, and treat the absolute value as an estimate.
 ## Exit codes
 
 0: every check passed. 1: a net is split, or a loop, a rail, a sense tap, a heat case or a line is
-open, in error or over its limit, or the return-path screen lists more than `max_listed`, or
-(`status`) a record is missing, failing or out of date. 2: the board, the sidecar file or the solver
+open, in error or over its limit, or the return-path screen lists more than `max_listed`, or copper
+is closer than its voltage allows, or (`status`) a record is missing, failing or out of date. 2: the board, the sidecar file or the solver
 couldn't be used.

@@ -7,7 +7,7 @@ a switching loop has, where a rail drops, what gets hot. This tool reads the boa
 things out from the real copper, and gives each one a number, a pass or fail, and a study record you can
 file with the design.
 
-Six checks are in this version:
+Seven checks are in this version:
 
 | Check | Command | What it tells you |
 |---|---|---|
@@ -17,6 +17,7 @@ Six checks are in this version:
 | Heat | `kicad-physics thermal` | For each case you describe (what each part gives off, the air around the board): the temperature of the copper on every layer, the hottest point, and each part's pads and junction. Metal-core boards included. |
 | Return paths | `kicad-physics returns` | Where a track's return current cannot follow it: tracks that cross a split or a gap in the plane next to them or run off its edge, and layer changes with nothing close by to take the return across. |
 | Impedance | `kicad-physics impedance` | For each line you name, a single track or a pair: the impedance of its tracks as routed, from their width, the planes and pours round them and the board's own stack-up, and how much of the line's length is off its target. |
+| Clearance | `kicad-physics clearance` | For the nets whose voltages you give: whether the copper round them is as far away as IPC-2221B asks for that voltage, on every layer, with a pad counted as open copper. Writes the same demands as KiCad custom rules. |
 
 `kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
 still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
@@ -68,7 +69,7 @@ under WSL. The self-test and the rail check need no outside solver.
 
 What to check is written in `<board>.physics.toml` beside the board (or `-c FILE`). The self-test
 and the return-path screen need no sidecar file; the loop check needs its loops, the rail check its
-rails, the heat check its cases and the impedance check its lines.
+rails, the heat check its cases, the impedance check its lines and the clearance check its voltages.
 
 ```toml
 freq = 10e6      # Hz the loops are solved at (default 10 MHz)
@@ -125,11 +126,13 @@ What the reader takes as copper:
 - tracks and arcs, including tracks whose solder mask is opened;
 - vias and through-hole pads, which join the layers they span;
 - the filled copper of zones, as saved in the board (fill the zones and save before running);
-- shapes drawn on a copper layer and given a net: filled ones are copper all over, outlines and lines
-  are copper as wide as their stroke.
+- shapes drawn on a copper layer: filled ones are copper all over, outlines and lines are copper as
+  wide as their stroke;
+- pours and drawn shapes with no net, as copper that belongs to no net: it joins nothing, but it
+  carries heat and other copper has to keep its distance from it.
 
 What it does not read yet is counted and listed in the result and in the study record: copper shapes
-drawn inside footprints (antennas, net ties), copper graphics with no net, the line and arc parts of
+drawn inside footprints (antennas, net ties), the line and arc parts of
 custom pads, trapezoid and chamfered pads, and per-layer pad stacks (read with their top-layer shape).
 
 ## Loop inductance
@@ -724,6 +727,122 @@ and in picoseconds, and for every line the delay along its tracks.
 `tests/test_tline.py` runs these. No measurement on a built board stands behind the numbers yet: a
 test coupon from the fab, or a TDR on the first boards, is what would.
 
+## Clearance
+
+KiCad holds any two nets of a net class the same distance apart. What a board needs depends on the
+voltage between the two pieces of copper and on where they are: 60 V may run 0.13 mm from a logic
+track when both are under solder mask, needs 0.5 mm at the open copper of a pad, and 0.1 mm inside
+the board. One number for a net class is either too tight for the pads or wastes the room everywhere
+else.
+
+`kicad-physics clearance BOARD` takes the nets' voltages, measures the gap between the copper of
+each of those nets and all the copper near it at another voltage, layer by layer, and holds every gap
+against the spacing IPC-2221B's table 6-1 asks for that voltage in that place. It then writes the
+same demands as KiCad custom rules, so that KiCad's own DRC and its router hold the board to them
+from then on.
+
+```toml
+[clearance]
+volts = { "VBUS" = 60, "SW" = 60, "GATE" = 12 }   # net names or patterns; a net not named is at 0 V
+# coated = true           # tracks and pours on the outer layers are under solder mask (default true)
+# conformal = false       # the assembled board gets a conformal coating
+# altitude_m = 0          # where it is used: above 3050 m bare copper needs more
+# accept = ["D1"]         # parts whose own pads are closer than asked, looked at and accepted
+# rules_above_mm = 0.2    # write a KiCad rule only for a spacing above this
+```
+
+Give each net the highest voltage it sees against the nets left at 0 V, DC or AC peak, ringing and
+surges included. Two nets with voltages are held to the difference between them, and two nets at the
+same voltage are not compared.
+
+```
+$ kicad-physics clearance hw/driver-board/driver-board.kicad_pcb
+| Net | V | Closest call | Apart by (V) | Spacing (mm) | Needs (mm) | Rule | Layer | At (mm) | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| `GATE` | 12 | no copper at another voltage within 0.4 mm | – | – | – | – | – | – | ok |
+| `SW` | 60 | to `GND`: pad D1:1 and pad D1:2 | 60 | 0.400 | 0.5 | A6 | F.Cu | 126.5, 106.8 | TOO CLOSE in 1 place |
+| `VBUS` | 60 | to `SENSE`: pad J1:1 and a track | 60 | 0.300 | 0.5 | A6 | F.Cu | 104.0, 106.8 | TOO CLOSE in 1 place |
+
+2 places closer than IPC-2221B table 6-1 asks.
+
+| # | Between | Apart by (V) | Layer | It is | Spacing (mm) | Needs (mm) | Rule | At (mm) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `SENSE` and `VBUS` | 60 | F.Cu | a track and pad J1:1 | 0.300 | 0.5 | A6: at a pad, bare, up to 3050 m | 104.0, 106.8 |
+| 2 | `GND` and `SW` | 60 | F.Cu | pad D1:2 and pad D1:1 | 0.400 | 0.5 | A6: at a pad, bare, up to 3050 m | 126.5, 106.8 |
+clearance: KiCad rules at hw/driver-board/driver-board.physics/clearance/clearance.kicad_dru
+```
+
+![The clearance record's drawing: the copper of the nets with a voltage on each layer, the other
+copper behind it, and the two places that are too close, numbered as in the table](docs/clearance-figure.png)
+
+The first table has a row for each net with a voltage and its closest call, which is the place with
+the least room to spare, not the smallest gap. The second lists every place that is too close, once
+for each two nets, layer and column of the table, at its tightest spot. Place 1 is a track to move.
+Place 2 is the two pads of one diode: its package sets that gap and no layout can widen it. The
+choices there are a larger package, a conformal coating (0.13 mm at a coated pad), or, when the part
+is rated for the voltage across it and that is good enough for the product, the part's name under
+`accept`, which shows the place and no longer fails on it. Only the pads of one part can be accepted.
+
+### The rules for KiCad
+
+`clearance.kicad_dru` in the record holds a rule for each two voltages, for the inner layers, the
+outer layers and the pads:
+
+```
+(rule "kicad-physics: 60 V to 0 V, at pads on the outer layers (A6, 60 V apart)"
+  (layer outer)
+  (condition "(A.NetName == 'SW' || A.NetName == 'VBUS') && (B.NetName != 'GATE' && B.NetName != 'SW' && B.NetName != 'VBUS') && (A.Type == 'Pad' || B.Type == 'Pad')")
+  (constraint clearance (min 0.5mm)))
+(rule "kicad-physics: 60 V to 12 V, at pads on the outer layers (A6, 48 V apart)"
+  (layer outer)
+  (condition "(A.NetName == 'SW' || A.NetName == 'VBUS') && (B.NetName == 'GATE') && (A.Type == 'Pad' || B.Type == 'Pad')")
+  (constraint clearance (min 0.4mm)))
+```
+
+Paste them into the project's custom rules (Board Setup, Custom Rules) below the rules that are
+there, because in KiCad the last rule that fits wins. Zones filled after that keep these distances
+too. A custom rule replaces a net class's clearance even where it asks for less, so no rule is
+written for a spacing the project already asks for: the bar is the largest clearance of a net class
+in the `.kicad_pro` beside the board, 0.2 mm when there is none, or `rules_above_mm`. The 0.13 mm
+that 60 V needs under solder mask is such a spacing here. The check itself measures every gap
+against the table whatever the rules say. The rules name the nets as they are on the board today:
+run the check again after nets are added or renamed.
+
+### What it is, and what it isn't
+
+- The spacings are IPC-2221B's table 6-1, printed in every record. They were keyed into
+  `checks/clearance.py` from published copies of the table: hold them against your copy of the
+  standard before a product depends on them.
+- It is not a safety standard's creepage and clearance. Mains, and anything a person can touch that
+  must stay safe after a fault, need IEC 62368-1 or the standard of the product, with its pollution
+  degrees and material groups. This check is for function: that 60 V and 3.3 V do not arc or track
+  across a working board.
+- Inside the board the column is B1. On the outer layers, tracks, vias and pours are taken as under
+  solder mask (B4), or bare with `coated = false` (B2, and B3 above 3050 m). A pad is open copper
+  whatever covers the tracks (A6; A7 with `conformal = true`; B3 above 3050 m; on a bare board the
+  larger of A6 and B2). The tool does not know of a via left open or a track whose mask is opened:
+  such copper needs the pad's spacing.
+- The gap is the shortest way between the two shapes on one layer. Spacing from layer to layer
+  through the laminate is not judged, and neither is a slot milled between two conductors, which
+  lengthens the way along the surface.
+- Copper with no net is at 0 V here. The board's edge, mounting hardware and the parts themselves
+  (a heat sink, a tall capacitor's can) are not in it.
+
+### Checked against
+
+KiCad's own DRC, with the generated rules pasted in, on boards made for it: tracks, pads, vias,
+pours and drawn copper just under and just over each kind of rule, on outer and inner layers, with
+two voltages besides zero, and with net names that carry slashes, braces and spaces. KiCad 10.0.7
+reported the same places as the check, each with the same spacing asked and the same gap measured.
+The same comparison on two real boards, a single-layer one in KiCad 9.0.8 and a six-layer one in
+KiCad 10.0.7 with its project's own rules above the generated ones, gave the same places and gaps
+within 0.001 mm. A zone refilled by KiCad 10.0.7 with the rules in place kept 0.8 mm from a 400 V
+track and 1.5 mm from its pad, where it had filled to 0.2 mm without them.
+
+To repeat it on your board, run `kicad-cli pcb drc --all-track-errors`: without that option KiCad
+reports one clearance error for each track, and it stops counting at 499 of them. KiCad is not run
+by the tests; `tests/test_clearance.py` holds the check to gaps drawn at known distances.
+
 ## Study records
 
 Each check writes a folder you can keep with the design data: `<board>.physics/<check>/` beside the
@@ -757,6 +876,11 @@ tag-board.physics/
   impedance/
     report.html  report.md  summary.json
     line1_USB_to_the_connector.png                             one drawing per line
+    inputs/          the sidecar file
+  clearance/
+    report.html  report.md  summary.json
+    clearance.png                                              the nets with a voltage, layer by layer
+    clearance.kicad_dru                                        the same demands as KiCad custom rules
     inputs/          the sidecar file
 ```
 
@@ -836,8 +960,8 @@ study record as it is, so that record always covers every loop, rail, case and l
 the part is written there.
 
 Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap, a heat case or a line
-is open, in error or over its limit, the return-path screen lists more than `max_listed`, or for
-`status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
+is open, in error or over its limit, the return-path screen lists more than `max_listed`, copper is
+closer than its voltage allows, or for `status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
 be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard

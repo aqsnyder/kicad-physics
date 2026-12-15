@@ -42,10 +42,11 @@ def test_an_unfilled_graphic_is_only_its_outline(tmp_path):
     assert pieces(load(tmp_path, *TWO_PADS, drawn("A", "F.Cu", ring, width=0.2))) == 1
 
 
-def test_a_graphic_with_no_net_is_noted_not_read(tmp_path):
+def test_a_graphic_with_no_net_is_copper_that_joins_nothing(tmp_path):
     shape = drawn("A", "F.Cu", [(99.9, 99.9), (105.1, 99.9), (105.1, 100.1), (99.9, 100.1)]).replace(' (net "A")', "")
     b = load(tmp_path, *TWO_PADS, shape)
     assert pieces(b) == 2 and any("copper graphics with no net" in n for n in b.notes)
+    assert [f.net for f in b.fills] == [""]
 
 
 def test_a_track_with_its_mask_opened_is_read(tmp_path):

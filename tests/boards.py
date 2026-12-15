@@ -366,3 +366,17 @@ def pair_line(w=0.2, gap=0.15, apart=0.0, longer=0.0):
     else:
         items.append(track("DN", 105, y2, 135 + longer, y2, w=w))
     return items
+
+
+# ---- boards for the clearance check
+
+def side_by_side(gap, layer="F.Cu", nets=("HV", "LOW"), w=0.3, y=110.0):
+    """Two tracks from x = 105 to 125 mm, `gap` mm apart from edge to edge."""
+    return [track(nets[0], 105, y, 125, y, w, layer=layer),
+            track(nets[1], 105, y + w + gap, 125, y + w + gap, w, layer=layer)]
+
+
+def pad_beside_a_track(gap, nets=("HV", "LOW"), ref="J1", y=110.0):
+    """A 1 mm square pad of the first net at (110, y) and a 0.2 mm track of the second net `gap` mm below it."""
+    return [part_pads(ref, [("1", 110, y, nets[0], 1, 1)]),
+            track(nets[1], 105, y + 0.5 + gap + 0.1, 125, y + 0.5 + gap + 0.1, 0.2)]

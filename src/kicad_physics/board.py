@@ -351,15 +351,14 @@ def load(path):
     # ---- filled pours
     for zn in findall(root, "zone"):
         name = val(zn, "net_name")
-        net = str(name) if name is not None else net_of(zn)
-        if not net:
-            continue
+        net = str(name) if name is not None else net_of(zn)      # a pour with no net is copper all the same
         for fpoly in findall(zn, "filled_polygon"):
             pts = [(float(p[1]), float(p[2])) for p in findall(find(fpoly, "pts"), "xy")]
             if len(pts) >= 3:
                 b.fills.append(Fill(net, str(val(fpoly, "layer")), pts, uuid=uuid(zn)))
 
     # ---- copper drawn as graphics: a filled shape is a pour, an outline or a line is a track
+    loose = 0
     for g in root:
         if not (isinstance(g, list) and g and str(g[0]).startswith("gr_")):
             continue
@@ -375,8 +374,7 @@ def load(path):
             continue
         net, w = net_of(g), _stroke(g)
         if not net:
-            skip("copper graphics with no net")
-            continue
+            loose += 1
         for layer in ls:
             if closed and _filled(g) and len(pts) >= 3:
                 b.fills.append(Fill(net, layer, pts, kind="graphic", grow=w / 2, uuid=uuid(g)))
@@ -387,4 +385,7 @@ def load(path):
 
     for reason, n in sorted(skipped.items()):
         b.notes.append(f"not read: {n} {reason}")
+    if loose:
+        b.notes.append(f"{loose} copper graphics with no net: read as copper that belongs to no net, so "
+                       f"{'it joins' if loose == 1 else 'they join'} nothing")
     return b

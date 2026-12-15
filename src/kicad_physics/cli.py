@@ -6,6 +6,7 @@
     kicad-physics thermal board.kicad_pcb      how hot the board and its parts get, for each case of heat
     kicad-physics returns board.kicad_pcb      where a track's return current cannot follow it in the plane
     kicad-physics impedance board.kicad_pcb    what the routed tracks of a line come to, against its target
+    kicad-physics clearance board.kicad_pcb    is the copper far enough apart for the voltage between it?
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
     kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
     kicad-physics guide                        how to run a study, for a person or an agent
@@ -16,8 +17,9 @@ Each check prints a Markdown table and writes a study record (report, plots, num
 also says what has changed since it.
 
 Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail, a heat case or a line
-is open, in error or over a limit; more return-path findings than allowed), or for status, a record is
-missing, failing or out of date. 2: the board, the sidecar file or a solver couldn't be used.
+is open, in error or over a limit; more return-path findings than allowed; copper too close for its
+voltage), or for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a
+solver couldn't be used.
 """
 import argparse
 import json
@@ -27,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import impedance, loop, rail, returns, selftest, sense, thermal
+from .checks import clearance, impedance, loop, rail, returns, selftest, sense, thermal
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -232,6 +234,21 @@ def do_impedance(run):
     return results, moved, page
 
 
+def do_clearance(run):
+    res = clearance.run(run.board, run.copper, run.cfg)
+    moved = clearance.since(run.previous("clearance"), res, run.prov["board"]["sha256"]) if res["status"] != "error" else None
+    print(clearance.table(res))
+    for note in res.get("notes", []):
+        print(f"note: {note}", file=sys.stderr)
+    if moved is not None:
+        print("\n" + "\n".join(clearance.since_lines(moved)))
+    folder = run.folder("clearance")
+    page = clearance.write_record(folder, run.board, run.copper, res, run.prov, run.cpath, moved) if folder else None
+    if page:
+        print(f"clearance: KiCad rules at {page.parent / 'clearance.kicad_dru'}", file=sys.stderr)
+    return res, moved, page
+
+
 def cmd_selftest(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -297,6 +314,17 @@ def cmd_impedance(a, argv):
     return 0 if ok else 1
 
 
+def cmd_clearance(a, argv):
+    run = Run(a, argv, need_sidecar=True)
+    res, moved, page = do_clearance(run)
+    ok = res["status"] == "ok"
+    summary = dict(run.prov, check="clearance", status="ok" if ok else "fail", clearance=res)
+    if moved is not None:
+        summary["clearance_since"] = moved
+    run.done(summary, [("clearance", page)])
+    return 0 if ok else 1
+
+
 def cmd_all(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -356,6 +384,16 @@ def cmd_all(a, argv):
         pages.append(("impedance", page))
     else:
         print("note: no [[line]] tables in the sidecar file, so the impedance check has nothing to do", file=sys.stderr)
+    if "clearance" in run.cfg:
+        print()
+        res, moved, page = do_clearance(run)
+        summary["clearance"] = res
+        if moved is not None:
+            summary["clearance_since"] = moved
+        ok = ok and res["status"] == "ok"
+        pages.append(("clearance", page))
+    else:
+        print("note: no [clearance] table in the sidecar file, so clearances are not measured", file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -377,6 +415,8 @@ def cmd_status(a, argv):
         checks.append("returns")
     if cfg.get("line"):
         checks.append("impedance")
+    if "clearance" in cfg:
+        checks.append("clearance")
     for check in checks:
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
@@ -472,6 +512,10 @@ def parser():
                       "Solve each line in the sidecar file's [[line]] tables: the impedance of its tracks as "
                       "routed, from their width, the planes and pours round them and the board's own stack-up, "
                       "and how much of the line's length is off its target.", cmd_impedance))
+    check("clearance", "is the copper far enough apart for the voltage between it?",
+          "Measure the gap between every net that has a voltage in the sidecar file's [clearance] table and the "
+          "copper near it, hold each against IPC-2221B's spacing for that voltage, and write the same demands as "
+          "KiCad custom rules.", cmd_clearance)
     p = check("all", "the self-test, then every check the sidecar file defines",
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)
