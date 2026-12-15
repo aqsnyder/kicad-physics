@@ -14,7 +14,9 @@ Two checks are in this version:
 | Reader self-test | `kicad-physics selftest` | Whether the tool sees every net on the board as one piece of copper. Run it first: every other check trusts the copper it finds. |
 | Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry. |
 
-`kicad-physics all` runs both. DC voltage drop, current density and copper heating are being built next.
+`kicad-physics all` runs both, `kicad-physics status` says whether a board's study records are still
+about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person or an
+agent. DC voltage drop, current density and copper heating are being built next.
 
 ```
 $ kicad-physics all hw/tag-board/tag-board.kicad_pcb
@@ -207,6 +209,51 @@ inside the file and loads nothing from the network.
 
 `--no-record` prints the table and writes nothing.
 
+### Records over time
+
+Commit the record with the board, in the same commit: `report.md`, `summary.json`, the PNG files and
+`inputs/`. Leave `report.html` out of the repository (add `*.physics/**/report.html` to `.gitignore`):
+it holds the same pictures again in one file, for attaching to a CI run or a release package.
+
+With a record beside the board, the tool can answer two questions that matter while a layout is
+changing.
+
+**Is the record still about this board?** `kicad-physics status` reads only the records and two
+checksums, so it is quick on any board:
+
+```
+$ kicad-physics status hw/tag-board/tag-board.kicad_pcb
+| Check | Recorded | Result | Record |
+|---|---|---|---|
+| selftest | 2026-03-02 14:10 UTC | ok | current |
+| loops | 2026-03-02 14:10 UTC | ok | STALE: the board file has changed |
+
+Run `kicad-physics all hw/tag-board/tag-board.kicad_pcb` to bring the records up to date.
+```
+
+It exits 1 when a record is missing, failing or stale, so CI can refuse a board whose study was not
+redone.
+
+**What did my change do?** Every run compares itself with the record that is already there, and
+`--no-record` leaves that record alone, so you can try a layout change against it as often as you
+like:
+
+```
+$ kicad-physics loops hw/tag-board/tag-board.kicad_pcb --no-record
+...
+Since the record of 2026-03-02 14:10 UTC (the board file has changed since):
+- EPD boost: Q2, D1, VGH cap C14: 7.4 nH, was 51.6 (-86 %); now ok, was over the limit
+```
+
+The same comparison goes into `summary.json` (`loops_since`, `selftest.since`) and the reports.
+
+### For agents
+
+`kicad-physics guide` prints a short guide written for an agent, or a person, running a study on a
+board: the order of work, what to check before trusting a number, what each note on a result means,
+the keys of `summary.json`, and what to commit. `summary.json` carries a `schema` number that goes up
+only when a key changes meaning or goes away.
+
 ## Options
 
 | Option | |
@@ -216,13 +263,14 @@ inside the file and loads nothing from the network.
 | `--no-record` | write no study record |
 | `--json FILE` | also write the result to FILE |
 | `--drc FILE` | `selftest`, `all`: KiCad's DRC report, to tell unrouted nets from reader gaps |
+| `--out DIR`, `--json FILE`, `-c FILE` | `status` takes these three too |
 | `--loop TEXT` | `loops`, `all`: only loops whose name contains TEXT (repeatable) |
 | `--keep DIR` | `loops`, `all`: keep each loop's FastHenry input in DIR |
 | `--fasthenry PATH` | `loops`, `all`: the solver binary |
 | `--jobs N` | `loops`, `all`: loops solved at once (default 2) |
 
-Exit code 0: every check passed. 1: a net is split, or a loop is open or over its limit.
-2: the board, the sidecar file or the solver couldn't be used.
+Exit code 0: every check passed. 1: a net is split, a loop is open or over its limit, or for `status`
+a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard
 error, so the output can be piped into a file or a CI summary.

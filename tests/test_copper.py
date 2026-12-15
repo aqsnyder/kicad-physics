@@ -149,3 +149,51 @@ def test_no_record_writes_nothing(tmp_path):
     p.write_text(rectangle_loop())
     assert cli.main(["selftest", str(p), "--no-record"]) == 0
     assert not (tmp_path / "t.physics").exists()
+
+
+# ---- records over time: is the record still about this board, and what changed since it
+
+def test_status_knows_a_missing_a_current_and_a_stale_record(tmp_path, capsys):
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(rectangle_loop())
+    assert cli.main(["status", str(p)]) == 1
+    assert "NO RECORD" in capsys.readouterr().out
+    assert cli.main(["selftest", str(p)]) == 0
+    assert cli.main(["status", str(p)]) == 0
+    assert "| selftest |" in (out := capsys.readouterr().out) and "current" in out
+    p.write_text(rectangle_loop(a=21.0))              # the board is edited after the record was made
+    assert cli.main(["status", str(p), "--json", str(tmp_path / "s.json")]) == 1
+    assert "STALE: the board file has changed" in capsys.readouterr().out
+    assert json.loads((tmp_path / "s.json").read_text())["records"]["selftest"]["stale"] == ["the board file has changed"]
+
+
+def test_status_fails_on_a_record_that_failed(tmp_path, capsys):
+    p = cut(tmp_path)
+    assert cli.main(["selftest", str(p)]) == 1
+    assert cli.main(["status", str(p)]) == 1
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_a_run_says_what_changed_since_the_record(tmp_path, capsys):
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(rectangle_loop())
+    assert cli.main(["selftest", str(p)]) == 0
+    assert "Since" not in capsys.readouterr().out     # nothing to compare with on the first run
+    cut(tmp_path)
+    assert cli.main(["selftest", str(p), "--no-record"]) == 1
+    out = capsys.readouterr().out
+    assert "the board file has changed since" in out and "- newly split: B" in out
+    summary = json.loads((tmp_path / "t.physics" / "selftest" / "summary.json").read_text())
+    assert summary["status"] == "ok" and summary["schema"] == 1      # --no-record left the record alone
+    assert cli.main(["selftest", str(p)]) == 1
+    p.write_text(rectangle_loop())
+    assert cli.main(["selftest", str(p)]) == 0
+    assert "- no longer split: B" in capsys.readouterr().out
+    since = json.loads((tmp_path / "t.physics" / "selftest" / "summary.json").read_text())["selftest"]["since"]
+    assert since["no_longer_split"] == ["B"] and since["board_changed"] is True
+
+
+def test_the_guide_is_shipped_and_printed(capsys):
+    assert cli.main(["guide"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("# Running a study with kicad-physics") and "summary.json" in out

@@ -16,6 +16,8 @@ from pathlib import Path
 
 from . import __version__
 
+SCHEMA = 1      # of summary.json: goes up when a key changes meaning or goes away, not when one is added
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -43,7 +45,7 @@ def git_state(path):
 
 def provenance(board, sidecar=None, command=None):
     """Where a result came from: the tool, the board file and the sidecar file."""
-    out = {"tool": {"name": "kicad-physics", "version": __version__},
+    out = {"schema": SCHEMA, "tool": {"name": "kicad-physics", "version": __version__},
            "generated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
            "board": {"file": board.path.name, "sha256": sha256(board.path), "format": board.version,
                      "git": git_state(board.path)}}
@@ -162,6 +164,26 @@ class Record:
         self.save("summary.json", json.dumps(summary, indent=1, ensure_ascii=False) + "\n")
         self.save("report.md", _md(title, blocks))
         return self.save("report.html", _html(title, blocks, self.dir))
+
+
+def previous(folder):
+    """The summary of the record already in `folder`, or None if there is none that can be read."""
+    try:
+        prev = json.loads((Path(folder) / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return prev if isinstance(prev, dict) else None
+
+
+def when(stamp):
+    """2026-12-15T06:49:31Z -> 2026-12-15 06:49 UTC"""
+    return str(stamp or "an unknown time").replace("T", " ")[:16] + (" UTC" if stamp else "")
+
+
+def since_head(since):
+    """'the record of <time> (<same board file or not>)' for a result's `since` entry."""
+    return (f"the record of {when(since['record'])} "
+            f"({'the board file has changed since' if since['board_changed'] else 'same board file'})")
 
 
 def record_folder(board_path, check, out=None):

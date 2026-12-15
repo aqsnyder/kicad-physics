@@ -65,6 +65,31 @@ def run(board, copper=None, unrouted=(), drc=None):
     return res
 
 
+def since(prev, res, board_sha):
+    """Which nets are split now and were not in the record `prev` (an earlier summary.json, or None), and
+    the other way round. Nets known to be unrouted don't count."""
+    if not prev or "selftest" not in prev:
+        return None
+    was = {s.get("net") for s in prev["selftest"].get("split", []) if not s.get("unrouted")}
+    now = {s["net"] for s in res["split"] if not s["unrouted"]}
+    return {"record": prev.get("generated"), "board_changed": (prev.get("board") or {}).get("sha256") != board_sha,
+            "newly_split": sorted(now - was), "no_longer_split": sorted(was - now)}
+
+
+def since_lines(s):
+    from .. import report
+    if s is None:
+        return []
+    if not s["newly_split"] and not s["no_longer_split"]:
+        return [f"The same nets read as one piece as in {report.since_head(s)}."]
+    out = [f"Since {report.since_head(s)}:"]
+    if s["newly_split"]:
+        out.append("- newly split: " + ", ".join(s["newly_split"]))
+    if s["no_longer_split"]:
+        out.append("- no longer split: " + ", ".join(s["no_longer_split"]))
+    return out
+
+
 def _pieces(groups):
     out = []
     for g in groups[:4]:
@@ -97,6 +122,8 @@ def table(res):
                       f"this version of the board?"]
     for note in res["notes"]:
         lines += ["", f"note: {note}"]
+    if res.get("since"):
+        lines += ["", *since_lines(res["since"])]
     return "\n".join(lines)
 
 
@@ -120,6 +147,11 @@ def write_record(folder, board, copper, res, prov, sidecar=None):
             [s["net"], s["pads"], len(s["pieces"]),
              {"listed": "unrouted (listed in the sidecar file)", "kicad": "unrouted (KiCad's DRC agrees)",
               None: "SPLIT"}[s["unrouted"]], _pieces(s["pieces"])] for s in split]))
+    moved = since_lines(res.get("since"))
+    if moved:
+        blocks.append(("p", moved[0]))
+        if len(moved) > 1:
+            blocks.append(("list", [line[2:] for line in moved[1:]]))
     if plot.board_copper(board, copper, rec.dir / "copper.png", [s["net"] for s in split]):
         res["plot"] = "copper.png"
         blocks.append(("img", "copper.png", "All the copper the reader found, layer by layer"))

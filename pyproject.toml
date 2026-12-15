@@ -25,5 +25,8 @@ kicad-loop-inductance-fasthenry = "kicad_physics.cli:legacy_fasthenry_main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+kicad_physics = ["guide.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -106,3 +106,27 @@ def test_all_fails_when_a_check_fails(tmp_path):
     (tmp_path / "t.physics.toml").write_text(SIDECAR.replace("100", "5"))
     assert cli.main(["all", str(tmp_path / "t.kicad_pcb"), "--no-record"]) == 1
     assert not (tmp_path / "t.physics").exists()
+
+
+def test_a_run_says_how_far_each_loop_moved_since_the_record(tmp_path, capsys):
+    board_file = tmp_path / "t.kicad_pcb"
+    board_file.write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR)
+    assert cli.main(["loops", str(board_file)]) == 0
+    assert "Since" not in capsys.readouterr().out
+    assert cli.main(["loops", str(board_file), "--no-record"]) == 0
+    assert "No loop has moved since the record of" in capsys.readouterr().out
+    board_file.write_text(rectangle_loop(b=5.0))      # the loop is made half as tall
+    (tmp_path / "t.physics.toml").write_text(SIDECAR.replace("100", "30") + '[[loop]]\nname = "again"\n'
+                                             'port = "P1:1-2"\npath = ["J1:2-1"]\n')
+    assert cli.main(["loops", str(board_file)]) == 1
+    out = capsys.readouterr().out
+    assert "the board file has changed since" in out and "- again: new, not in that record" in out
+    (line,) = [l for l in out.splitlines() if l.startswith("- big loop:")]
+    assert "nH, was 51.6 (-" in line and "now over the limit, was ok" in line
+    summary = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())
+    assert [r["change"] for r in summary["loops_since"]["loops"]] == ["moved", "new"]
+    assert summary["loops_since"]["loops"][0]["was_L_nH"] == pytest.approx(51.6, abs=0.1)
+    assert "- big loop:" in (tmp_path / "t.physics" / "loops" / "report.md").read_text()
+    assert cli.main(["status", str(board_file)]) == 1          # recorded, current, and failing
+    assert "| loops |" in (out := capsys.readouterr().out) and "FAIL" in out and "STALE" not in out

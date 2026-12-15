@@ -209,6 +209,55 @@ def table(results):
     return "\n".join(rows)
 
 
+WORDS = {"ok": "ok", "over": "over the limit", "open": "open", "error": "in error"}
+
+
+def since(prev, results, board_sha):
+    """What moved since the record `prev` (the summary.json of an earlier run, or None): for each loop, its
+    earlier inductance and result, and whether it moved by 0.05 nH or changed its result."""
+    if not prev or "loops" not in prev:
+        return None
+    old = {l.get("name"): l for l in prev["loops"]}
+    rows = []
+    for r in results:
+        o = old.pop(r["name"], None)
+        if o is None:
+            rows.append({"name": r["name"], "change": "new"})
+            continue
+        moved = r["status"] != o.get("status") or ("L_nH" in r) != ("L_nH" in o) or (
+            "L_nH" in r and abs(r["L_nH"] - o["L_nH"]) >= 0.05)
+        rows.append({"name": r["name"], "change": "moved" if moved else "same", "was_L_nH": o.get("L_nH"),
+                     "was_status": o.get("status")})
+    return {"record": prev.get("generated"), "board_changed": (prev.get("board") or {}).get("sha256") != board_sha,
+            "loops": rows, "removed": sorted(n for n in old if n)}
+
+
+def since_lines(s, results):
+    """The `since` entry as lines of text."""
+    from .. import report
+    if s is None:
+        return []
+    now = {r["name"]: r for r in results}
+    out = []
+    for row in s["loops"]:
+        r = now[row["name"]]
+        if row["change"] == "new":
+            out.append(f"{row['name']}: new, not in that record")
+        elif row["change"] == "moved":
+            parts = []
+            if "L_nH" in r and row["was_L_nH"] is not None and abs(r["L_nH"] - row["was_L_nH"]) >= 0.05:
+                pct = 100 * (r["L_nH"] - row["was_L_nH"]) / row["was_L_nH"] if row["was_L_nH"] else 0
+                parts.append(f"{r['L_nH']:.1f} nH, was {row['was_L_nH']:.1f} ({pct:+.0f} %)")
+            if r["status"] != row["was_status"]:
+                parts.append(f"now {WORDS.get(r['status'], r['status'])}, was "
+                             f"{WORDS.get(row['was_status'], row['was_status'])}")
+            out.append(f"{row['name']}: " + "; ".join(parts))
+    out += [f"{name}: in that record, not in the sidecar file now" for name in s["removed"]]
+    if not out:
+        return [f"No loop has moved since {report.since_head(s)}."]
+    return [f"Since {report.since_head(s)}:"] + [f"- {line}" for line in out]
+
+
 def headline(results):
     """One sentence for the top of the record."""
     n = len(results)
@@ -225,9 +274,9 @@ def headline(results):
     return f"All {n} loops are closed, and the {len(limited)} with a limit are within it"
 
 
-def write_record(folder, board, copper, sidecar, prepared, prov, solver_note):
-    """Write the study record of a run: `prepared` is [(result, Model or None)], solved.
-    Returns the path of report.html."""
+def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, moved=None):
+    """Write the study record of a run: `prepared` is [(result, Model or None)], solved; `moved` is what
+    since() returned. Returns the path of report.html."""
     from .. import plot, report
     rec = report.Record(folder)
     rec.save("inputs/" + Path(sidecar).name, Path(sidecar).read_text(encoding="utf-8"))
@@ -244,6 +293,11 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note):
                    f"{r['R_mOhm']:.0f}" if "R_mOhm" in r else "–",
                    {"ok": "ok" if r.get("max_nH") is not None else "measured", "over": "OVER LIMIT"}.get(
                        r["status"], r["status"].upper())] for r in results])]
+    lines = since_lines(moved, results)
+    if lines:
+        blocks.append(("p", lines[0]))
+        if len(lines) > 1:
+            blocks.append(("list", [line[2:] for line in lines[1:]]))
     for k, (r, m) in enumerate(prepared, 1):
         blocks.append(("h", r["name"]))
         if m is None or "L_nH" not in r:
@@ -270,4 +324,6 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note):
     if board.notes:
         blocks += [("h", "Reader notes"), ("list", board.notes)]
     summary = dict(prov, check="loops", solver=solver_note, status="ok" if not bad else "fail", loops=results)
+    if moved is not None:
+        summary["loops_since"] = moved
     return rec.write(f"Loop inductance: {board.path.stem}", blocks, summary)

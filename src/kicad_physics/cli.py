@@ -3,13 +3,17 @@
     kicad-physics selftest board.kicad_pcb     does the reader see every net as one piece of copper?
     kicad-physics loops board.kicad_pcb        loop inductance of the loops named in board.physics.toml
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
+    kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
+    kicad-physics guide                        how to run a study, for a person or an agent
     kicad-physics fasthenry                    build the FastHenry solver the loop check uses
 
 Each check prints a Markdown table and writes a study record (report, plots, numbers, inputs) into
-<board>.physics/<check>/ beside the board, or under --out DIR.
+<board>.physics/<check>/ beside the board, or under --out DIR. Where a record is already there, the check
+also says what has changed since it.
 
-Exit code 0: every check passed. 1: a check failed (a net is split, a loop is open or over its limit).
-2: the board, the sidecar file or a solver couldn't be used.
+Exit code 0: every check passed. 1: a check failed (a net is split, a loop is open or over its limit), or
+for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a solver
+couldn't be used.
 """
 import argparse
 import json
@@ -69,6 +73,10 @@ class Run:
     def folder(self, check):
         return None if self.a.no_record else report.record_folder(self.bpath, check, self.a.out)
 
+    def previous(self, check):
+        """The record of this check that is already there (also read with --no-record), or None."""
+        return report.previous(report.record_folder(self.bpath, check, self.a.out))
+
     def done(self, summary, pages):
         if self.a.json:
             Path(self.a.json).write_text(json.dumps(summary, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -83,6 +91,9 @@ def do_selftest(run):
         res = selftest.run(run.board, run.copper, unrouted=cfg.get("unrouted", []), drc=getattr(run.a, "drc", None))
     except ValueError as e:
         raise UsageError(str(e)) from None
+    moved = selftest.since(run.previous("selftest"), res, run.prov["board"]["sha256"])
+    if moved is not None:
+        res["since"] = moved
     print(selftest.table(res))
     folder = run.folder("selftest")
     page = selftest.write_record(folder, run.board, run.copper, res, run.prov, run.cpath) if folder else None
@@ -105,11 +116,14 @@ def do_loops(run):
     with ThreadPoolExecutor(max(1, getattr(a, "jobs", 2))) as ex:      # the solver runs are what take the time
         results = list(ex.map(lambda rm: loop.solve(*rm, binary=binary, keep=keep), prepared))
     print(loop.table(results))
+    moved = loop.since(run.previous("loops"), results, run.prov["board"]["sha256"])
+    if moved is not None:
+        print("\n" + "\n".join(loop.since_lines(moved, results)))
     note = (f"FastHenry (binary SHA-256 `{report.sha256(binary)[:16]}…`; `kicad-physics fasthenry` builds it from "
             f"{fasthenry.REPO} at commit {fasthenry.REV})")
     folder = run.folder("loops")
-    page = loop.write_record(folder, b, run.copper, run.cpath, prepared, run.prov, note) if folder else None
-    return results, note, page
+    page = loop.write_record(folder, b, run.copper, run.cpath, prepared, run.prov, note, moved) if folder else None
+    return results, note, moved, page
 
 
 def cmd_selftest(a, argv):
@@ -121,10 +135,12 @@ def cmd_selftest(a, argv):
 
 def cmd_loops(a, argv):
     run = Run(a, argv, need_sidecar=True)
-    results, note, page = do_loops(run)
+    results, note, moved, page = do_loops(run)
     ok = all(r["status"] == "ok" for r in results)
-    run.done(dict(run.prov, check="loops", solver=note, status="ok" if ok else "fail", loops=results),
-             [("loops", page)])
+    summary = dict(run.prov, check="loops", solver=note, status="ok" if ok else "fail", loops=results)
+    if moved is not None:
+        summary["loops_since"] = moved
+    run.done(summary, [("loops", page)])
     return 0 if ok else 1
 
 
@@ -136,8 +152,10 @@ def cmd_all(a, argv):
     pages = [("selftest", page)]
     if run.cfg.get("loop"):
         print()
-        results, note, page = do_loops(run)
+        results, note, moved, page = do_loops(run)
         summary.update(solver=note, loops=results)
+        if moved is not None:
+            summary["loops_since"] = moved
         ok = ok and all(r["status"] == "ok" for r in results)
         pages.append(("loops", page))
     else:
@@ -145,6 +163,48 @@ def cmd_all(a, argv):
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
+
+
+def cmd_status(a, argv):
+    """Are the study records there, passing, and made from the board and sidecar file as they are now?
+    Reads only the records and two checksums, so it is quick on any board."""
+    bpath = Path(a.board)
+    if not bpath.is_file():
+        raise UsageError(f"no board at {bpath}")
+    cpath = sidecar(bpath, a.config, needed=False)
+    cfg = tomllib.loads(cpath.read_text(encoding="utf-8")) if cpath else {}
+    bsha, csha = report.sha256(bpath), report.sha256(cpath) if cpath else None
+    rows, ok, out = [], True, {}
+    for check in ["selftest"] + (["loops"] if cfg.get("loop") else []):
+        prev = report.previous(report.record_folder(bpath, check, a.out))
+        if prev is None:
+            rows.append(f"| {check} | – | – | NO RECORD |")
+            out[check] = {"record": None}
+            ok = False
+            continue
+        stale = []
+        if (prev.get("board") or {}).get("sha256") != bsha:
+            stale.append("the board file has changed")
+        if (prev.get("sidecar") or {}).get("sha256") != csha:
+            stale.append("the sidecar file has changed")
+        passed = prev.get("status") == "ok"
+        ok = ok and passed and not stale
+        rows.append(f"| {check} | {report.when(prev.get('generated'))} | {'ok' if passed else 'FAIL'} | "
+                    f"{'STALE: ' + ' and '.join(stale) if stale else 'current'} |")
+        out[check] = {"record": prev.get("generated"), "status": prev.get("status"), "stale": stale}
+    print("\n".join(["| Check | Recorded | Result | Record |", "|---|---|---|---|", *rows]))
+    if any(o.get("record") is None or o.get("stale") for o in out.values()):
+        print(f"\nRun `{PROG} all {a.board}` to bring the records up to date.")
+    if a.json:
+        Path(a.json).write_text(json.dumps({"schema": report.SCHEMA, "check": "status", "status": "ok" if ok else
+                                            "fail", "records": out}, indent=1) + "\n", encoding="utf-8")
+    return 0 if ok else 1
+
+
+def cmd_guide(a, argv):
+    from importlib import resources
+    print(resources.files("kicad_physics").joinpath("guide.md").read_text(encoding="utf-8"), end="")
+    return 0
 
 
 def cmd_fasthenry(a, argv):
@@ -188,6 +248,21 @@ def parser():
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)
     loop_options(p)
+
+    p = sub.add_parser("status", help="are the study records there, passing, and made from this board?",
+                       description="Look at the study records of a board without running anything: is there one "
+                                   "for each check, did it pass, and was it made from the board file and the "
+                                   "sidecar file as they are now?")
+    p.add_argument("board", help="the .kicad_pcb")
+    p.add_argument("-c", "--config", help="sidecar file (default: <board>.physics.toml beside the board)")
+    p.add_argument("--out", metavar="DIR", help="where the records are, if not <board>.physics beside the board")
+    p.add_argument("--json", metavar="FILE", help="also write the answer to FILE")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("guide", help="how to run a study, for a person or an agent",
+                       description="Print the guide to running a study: the order of work, what to check before "
+                                   "trusting a number, how to read summary.json and what to commit.")
+    p.set_defaults(func=cmd_guide)
 
     p = sub.add_parser("fasthenry", help="build the FastHenry solver from source at a pinned commit",
                        description="Clone FastHenry at a pinned commit, build it and install the binary. Needs git, "
