@@ -3,6 +3,7 @@
     kicad-physics selftest board.kicad_pcb     does the reader see every net as one piece of copper?
     kicad-physics loops board.kicad_pcb        loop inductance of the loops named in board.physics.toml
     kicad-physics rails board.kicad_pcb        DC drop, heat, current density and via current of its rails
+    kicad-physics thermal board.kicad_pcb      how hot the board and its parts get, for each case of heat
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
     kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
     kicad-physics guide                        how to run a study, for a person or an agent
@@ -12,9 +13,9 @@ Each check prints a Markdown table and writes a study record (report, plots, num
 <board>.physics/<check>/ beside the board, or under --out DIR. Where a record is already there, the check
 also says what has changed since it.
 
-Exit code 0: every check passed. 1: a check failed (a net is split, a loop or a rail is open or over a
-limit), or for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a solver
-couldn't be used.
+Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail or a heat case is open,
+in error or over a limit), or for status, a record is missing, failing or out of date. 2: the board, the
+sidecar file or a solver couldn't be used.
 """
 import argparse
 import json
@@ -24,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import loop, rail, selftest, sense
+from .checks import loop, rail, selftest, sense, thermal
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -169,6 +170,33 @@ def do_rails(run):
     return results, sensed, moved, page
 
 
+def do_thermal(run):
+    """The heat cases: how hot the board gets with the parts giving off what each case says."""
+    cases = run.cfg.get("heat", [])
+    only = getattr(run.a, "case", None)
+    if only:
+        cases = [c for c in cases if any(t.lower() in str(c.get("name", "")).lower() for t in only)]
+    if not cases:
+        raise UsageError(f"{run.cpath} lists no heat cases" + (" matching --case" if only else ""))
+    if not run.board.fills:
+        print("note: the board has no filled pours saved in it; only tracks and vias are modelled", file=sys.stderr)
+    cache = {}
+    solved = [thermal.run(run.board, c, run.cfg, run.copper, cache) for c in cases]
+    results = [r for r, _ in solved]
+    print(thermal.table(results))
+    for r in results:
+        for note in r.get("notes", []):
+            print(f"note: {r['name']}: {note}", file=sys.stderr)
+    moved = thermal.since(run.previous("thermal"), results, run.prov["board"]["sha256"])
+    if moved is not None:
+        if only:
+            moved["removed"] = []                     # the ones left out of this run are not gone
+        print("\n" + "\n".join(thermal.since_lines(moved, results)))
+    folder = run.folder("thermal", part=bool(only))
+    page = thermal.write_record(folder, run.board, run.copper, run.cpath, solved, run.prov, moved) if folder else None
+    return results, moved, page
+
+
 def cmd_selftest(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -197,6 +225,17 @@ def cmd_rails(a, argv):
     if moved is not None:
         summary["rails_since"] = moved
     run.done(summary, [("rails", page)])
+    return 0 if ok else 1
+
+
+def cmd_thermal(a, argv):
+    run = Run(a, argv, need_sidecar=True)
+    results, moved, page = do_thermal(run)
+    ok = all(r["status"] == "ok" for r in results)
+    summary = dict(run.prov, check="thermal", solver=thermal.SOLVER, status="ok" if ok else "fail", heat=results)
+    if moved is not None:
+        summary["heat_since"] = moved
+    run.done(summary, [("thermal", page)])
     return 0 if ok else 1
 
 
@@ -229,6 +268,16 @@ def cmd_all(a, argv):
     else:
         print("note: no [[rail]] or [[sense]] tables in the sidecar file, so the rail check has nothing to do",
               file=sys.stderr)
+    if run.cfg.get("heat"):
+        print()
+        results, moved, page = do_thermal(run)
+        summary["heat"] = results
+        if moved is not None:
+            summary["heat_since"] = moved
+        ok = ok and all(r["status"] == "ok" for r in results)
+        pages.append(("thermal", page))
+    else:
+        print("note: no [[heat]] tables in the sidecar file, so the thermal check has nothing to do", file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -244,7 +293,9 @@ def cmd_status(a, argv):
     cfg = tomllib.loads(cpath.read_text(encoding="utf-8")) if cpath else {}
     bsha, csha = report.sha256(bpath), report.sha256(cpath) if cpath else None
     rows, ok, out = [], True, {}
-    for check in ["selftest"] + (["loops"] if cfg.get("loop") else []) + (["rails"] if cfg.get("rail") or cfg.get("sense") else []):
+    checks = ["selftest"] + [name for name, tables in (("loops", ("loop",)), ("rails", ("rail", "sense")),
+                                                       ("thermal", ("heat",))) if any(cfg.get(t) for t in tables)]
+    for check in checks:
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
             rows.append(f"| {check} | – | – | NO RECORD |")
@@ -306,6 +357,9 @@ def parser():
     def rail_option(p):
         p.add_argument("--rail", action="append", help="only rails whose name contains this text (repeatable)")
 
+    def case_option(p):
+        p.add_argument("--case", action="append", help="only heat cases whose name contains this text (repeatable)")
+
     def drc_option(p):
         p.add_argument("--drc", metavar="FILE", help="KiCad's DRC report of this board (kicad-cli pcb drc --format "
                                                      "json): nets it lists as unconnected are unrouted, not "
@@ -320,11 +374,16 @@ def parser():
                       "Solve each rail in the sidecar file's [[rail]] tables at DC: the drop at each load, the "
                       "resistance, the heat in the copper, the current density and the current in each via.",
                       cmd_rails))
+    case_option(check("thermal", "how hot the board and its parts get, for each case of heat",
+                      "Solve each case in the sidecar file's [[heat]] tables in steady state: the temperature of "
+                      "the copper with the parts giving off the watts the case says, the hottest point, and each "
+                      "part's pads.", cmd_thermal))
     p = check("all", "the self-test, then every check the sidecar file defines",
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)
     loop_options(p)
     rail_option(p)
+    case_option(p)
 
     p = sub.add_parser("status", help="are the study records there, passing, and made from this board?",
                        description="Look at the study records of a board without running anything: is there one "

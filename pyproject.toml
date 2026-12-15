@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kicad-physics"
 version = "0.2.0"
-description = "Physics checks on a KiCad board, read straight from the .kicad_pcb: loop inductance and DC rail drop today, more to come"
+description = "Physics checks on a KiCad board, read straight from the .kicad_pcb: loop inductance, DC rail drop and heat today, more to come"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Aaron Snyder" }]

@@ -20,6 +20,7 @@ POUR_ALPHA = 0.32
 IDLE = "#e4e4e4"        # copper of the net that the map has no value for
 DENSITY = ["#eef4fd", "#c7dcf8", "#8fbaf0", "#4f95e6", "#257de0", "#1a5cab", "#103b70"]     # one hue, light to dark
 DROP = ["#fff3ea", "#fdd9bf", "#f9b68a", "#f6935a", "#f47230", "#bb5216", "#77320b"]
+BOARD = "#f1f1f1"       # bare board under the copper
 
 
 def _styled(draw):
@@ -467,5 +468,108 @@ def rail(board, copper, sv, result, path):
                            label="via or plated hole with 2 % of the current or more (the three largest say how much)"))
     fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0), ncol=2, frameon=False,
                fontsize=8.5, labelcolor=INK2, handlelength=1.6, columnspacing=1.6)
+    fig.savefig(path, facecolor=SURFACE)
+    return path
+
+
+@_styled
+def heat(board, sv, result, path):
+    """Draw one solved heat case: the temperature of the copper, a panel per copper layer that has copper,
+    with the parts that give off the heat outlined and the hottest point marked, and save it as a PNG."""
+    import numpy as np
+    from matplotlib import patheffects
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, PathPatch
+
+    from .geometry import pad_skel
+
+    mo, mesh, amb = sv.model, sv.model.mesh, sv.ambient
+    temp = amb + sv.rise[:mo.n_cu]
+    layers = [k for k, layer in enumerate(board.copper) if not mo.shapes[layer].is_empty]
+    x0, y0, x1, y1 = mo.outline.bounds
+    pad = 0.03 * max(x1 - x0, y1 - y0)
+    x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
+    lo, hi = amb, amb + max(result["rise_K"], 1e-3)      # the whole scale is used: air to the hottest point
+    cmap = LinearSegmentedColormap.from_list("heat", DROP)
+    fig, axes, down, left, ncol = _panels(len(layers), (y1 - y0) / (x1 - x0), head=1.0, foot=1.3)
+    halo = [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]
+    extent = ((mo.c0 - 0.5) * mesh, (mo.c0 + mo.nc - 0.5) * mesh, (mo.r0 + mo.nr - 0.5) * mesh, (mo.r0 - 0.5) * mesh)
+    named = sorted(sv.sources, key=lambda q: -q[2])[:8]             # the largest sources are named
+    hot_layer, hx, hy = sv.hottest
+    for k, li in enumerate(layers):
+        ax, layer = axes[k], board.copper[li]
+        _draw(ax, mo.outline, facecolor=BOARD)
+        sel = mo.on == li
+        heat_, area = np.zeros((mo.nr, mo.nc)), np.zeros((mo.nr, mo.nc))
+        np.add.at(heat_, (mo.row[sel], mo.col[sel]), temp[sel] * mo.mm2[sel])
+        np.add.at(area, (mo.row[sel], mo.col[sel]), mo.mm2[sel])
+        grid = np.divide(heat_, area, out=np.full((mo.nr, mo.nc), np.nan), where=area > 0)
+        im = ax.imshow(grid, cmap=cmap, norm=Normalize(lo, hi), interpolation="nearest", origin="upper", zorder=2,
+                       extent=extent)
+        clip = _path(mo.shapes[layer])
+        if clip is not None:
+            im.set_clip_path(PathPatch(clip, transform=ax.transData))
+        for pts in board.edge:
+            ax.plot([q[0] for q in pts], [q[1] for q in pts], color=INK2, linewidth=0.7, zorder=3)
+        per_pt = (x1 - x0) / (ax.get_position().width * fig.get_figwidth() * 72)     # mm per point
+        taken = [(q.x, q.y, max(q.w, q.h), max(q.w, q.h))          # a label keeps off the heated pads
+                 for _, pads, _ in sv.sources for q in pads if layer in q.layers]
+        for label, pads, watts in sv.sources:
+            here = [q for q in pads if layer in q.layers]
+            for q in here:
+                sk, r = pad_skel(q)
+                g = sk.buffer(r, quad_segs=8) if r > 0 else sk
+                ax.add_patch(PathPatch(_path(g), facecolor="none", edgecolor=INK, linewidth=0.8, zorder=5))
+            if here and (label, pads, watts) in named and not any(c.drill for c in here if li != layers[0]):
+                bx0, bx1 = min(q.x - q.w / 2 for q in here), max(q.x + q.w / 2 for q in here)
+                by0 = min(q.y - max(q.w, q.h) / 2 for q in here)
+                text = f"{label}  {watts:g} W"
+                w, h = 0.6 * 8 * len(text) * per_pt, 1.25 * 8 * per_pt
+                cx = min(max((bx0 + bx1) / 2, x0 + w / 2), x1 - w / 2)
+                cy = by0 - 3 * per_pt - h / 2
+                while cy - h / 2 > y0 and any(abs(cx - tx) < (w + tw) / 2 and abs(cy - ty) < (h + th) / 2
+                                              for tx, ty, tw, th in taken):
+                    cy -= h / 2                   # a label that would sit on a pad or another label moves up
+                taken.append((cx, cy, w, h))
+                ax.text(cx, cy, text, fontsize=8, color=INK, ha="center", va="center", path_effects=halo, zorder=7,
+                        clip_on=True)
+        if layer == hot_layer:
+            ax.plot([hx], [hy], marker="+", markersize=10, markeredgewidth=1.5, color=INK, zorder=8)
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y1, y0)                       # y runs down, as in KiCad
+        t = board.t.get(layer)
+        top = float(temp[sel].max()) if sel.any() else amb
+        _frame(ax, f"{layer}" + (f"  ({t * 1000:.0f} µm)" if t else "") + f"   up to {top:.1f} °C", ylabel=k % ncol == 0)
+
+    fig.text(left, down(0.32), result["name"], fontsize=13, color=INK, weight="bold", va="center")
+    at = result["hottest"]
+    parts = [f"{result['heat_W']:.3g} W into the board", f"air at {amb:g} °C",
+             f"hottest copper {result['hottest_C']:.1f} °C ({result['rise_K']:.1f} K over the air)"
+             + (f", by {at['near']} on {at['layer']}" if "near" in at else f", on {at['layer']}")]
+    limited = any(k in result for k in ("max_C", "max_rise_K", "part_max_C"))
+    sub = fig.text(left, down(0.64), "     ".join(parts) + ("" if limited else "     no limit set"), fontsize=10.5,
+                   color=INK, va="center")
+    if limited:
+        ok = result["status"] == "ok"
+        fig.canvas.draw()
+        right = sub.get_window_extent().x1 / fig.bbox.width
+        fig.text(right + 0.012, down(0.64), "✓ within limits" if ok else "✗ over limit", fontsize=10, weight="bold",
+                 color=SURFACE, va="center", bbox=dict(boxstyle="round,pad=0.3", facecolor=GOOD if ok else CRITICAL,
+                                                       edgecolor="none"))
+    height = fig.get_figheight()
+    cax = fig.add_axes([left, 0.55 / height, min(0.3, 3.2 / fig.get_figwidth()), 0.13 / height])
+    bar = fig.colorbar(ScalarMappable(Normalize(lo, hi), cmap), cax=cax, orientation="horizontal")
+    bar.outline.set_edgecolor(AXIS)
+    bar.outline.set_linewidth(0.6)
+    cax.tick_params(colors=INK2, labelsize=8, length=3, width=0.6)
+    cax.set_title("Copper temperature, °C", fontsize=9, color=INK, loc="left", pad=4)
+    keys = [Patch(facecolor="none", edgecolor=INK, linewidth=0.8, label="pad of a part that gives off heat"),
+            Line2D([], [], linestyle="none", marker="+", markersize=8, markeredgewidth=1.4, color=INK,
+                   label="hottest point"),
+            Patch(facecolor=BOARD, label="board with no copper on this layer")]
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left + min(0.3, 3.2 / fig.get_figwidth()) + 0.03, 0.18 / height),
+               ncol=1, frameon=False, fontsize=8.5, labelcolor=INK2, handlelength=1.6)
     fig.savefig(path, facecolor=SURFACE)
     return path

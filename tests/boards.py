@@ -226,3 +226,56 @@ def part_pads(ref, pads):
     ps = "".join(f' (pad "{n}" smd rect (at {x} {y}) (size {w} {h}) (layers "F.Cu") (net "{net}") (uuid "{ref}-{n}"))'
                  for n, x, y, net, w, h in pads)
     return f' (footprint "t:{ref}" (layer "F.Cu") (at 0 0) (property "Reference" "{ref}"){ps})'
+
+
+# ---- boards for the heat check
+
+def stackup(*entries):
+    """The board's stack-up, top to bottom: (name, type, mm thick) or (name, type, mm thick, material)."""
+    return " (setup (stackup " + " ".join(
+        f'(layer "{e[0]}" (type "{e[1]}") (thickness {e[2]})' + (f' (material "{e[3]}")' if len(e) > 3 else "") + ")"
+        for e in entries) + "))"
+
+
+def edge_rect(x0, y0, x1, y1):
+    return (f' (gr_rect (start {x0} {y0}) (end {x1} {y1}) (stroke (width 0.1) (type solid)) (fill no)'
+            f' (layer "Edge.Cuts"))')
+
+
+def edge_circle(x, y, r):
+    return (f' (gr_circle (center {x} {y}) (end {x + r} {y}) (stroke (width 0.1) (type solid)) (fill no)'
+            f' (layer "Edge.Cuts"))')
+
+
+def pour_over_pour(side=20.0, core=None):
+    """A square pour on the top with a pad P1 over all of it, and the same square on the bottom. `core`
+    names the material of a stack-up whose one dielectric is 1.6 mm of it; with a core the bottom is bare."""
+    items = [pour("A", "F.Cu", 100, 100, 100 + side, 100 + side),
+             pad("P1", 100 + side / 2, 100 + side / 2, "A", side, side)]
+    if core:
+        items.append(stackup(("F.Cu", "copper", 0.035), ("dielectric 1", "core", 1.6, core), ("B.Cu", "copper", 0.035)))
+    else:
+        items.append(pour("B", "B.Cu", 100, 100, 100 + side, 100 + side))
+    return pcb(*items, thickness=1.6)
+
+
+def strip_heated_at_one_end(length=60.0, w=3.0):
+    """A strip of pour with a pad P1 across its first half millimetre."""
+    return pcb(pour("A", "F.Cu", X0, Y0 - w / 2, X0 + length, Y0 + w / 2), pad("P1", X0 + 0.25, Y0, "A", 0.5, w))
+
+
+def round_pad_in_a_wide_plane(d=2.0, half=40.0):
+    return pcb(pour("A", "F.Cu", X0 - half, Y0 - half, X0 + half, Y0 + half),
+               pad("P1", X0, Y0, "A", d, d, shape="circle"))
+
+
+def pad_over_a_plane(with_via=True):
+    """A 2 mm pad P1 on the top, a 30 mm pour of the same net on the bottom, and a via from one to the other."""
+    items = [pad("P1", 110, 110, "A", 2, 2), pour("A", "B.Cu", 95, 95, 125, 125)]
+    return pcb(*items, *([via("A", 110, 110)] if with_via else []))
+
+
+def islands_side_by_side(gap=0.2):
+    """Two 5 mm squares of pour of two nets, `gap` apart, with a pad on each."""
+    return pcb(pour("A", "F.Cu", 100, 100, 105, 105), pad("P1", 102.5, 102.5, "A", 1, 1),
+               pour("B", "F.Cu", 105 + gap, 100, 110 + gap, 105), pad("P2", 107.5 + gap, 102.5, "B", 1, 1))

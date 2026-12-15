@@ -7,7 +7,7 @@ a switching loop has, where a rail drops, what gets hot. This tool reads the boa
 things out from the real copper, and gives each one a number, a pass or fail, and a study record you can
 file with the design.
 
-Three checks are in this version:
+Four checks are in this version:
 
 | Check | Command | What it tells you |
 |---|---|---|
@@ -15,9 +15,11 @@ Three checks are in this version:
 | Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry. |
 | DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. Also whether the copper outlasts the fuse in a fault, and what the copper adds to a current-sense reading. |
 
+| Heat | `kicad-physics thermal` | For each case you describe (what each part gives off, the air around the board): the temperature of the copper on every layer, the hottest point, and each part's pads and junction. Metal-core boards included. |
+
 `kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
 still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
-or an agent. Copper heating is being built next.
+or an agent.
 
 ```
 $ kicad-physics all hw/tag-board/tag-board.kicad_pcb
@@ -32,9 +34,14 @@ Self-test of the reader: 41 nets with two or more pads, 41 read as one piece of 
 |---|---|---|---|---|---|---|---|---|
 | 3V3: regulator to the module and the sensor | `+3V3` | 0.53 | – | 10.8 | 5 | 36 | 0.27 | ok |
 | 3V3: regulator to the module, transmit burst | `+3V3` | 1.2 | 17.84 | 21.4 | 26 | 82 | 0.62 | OVER LIMIT: drop 21.4 mV, limit 15 |
+
+| Case | Air (°C) | Heat (W) | Hottest (°C) | Rise (K) | Hottest at | Result |
+|---|---|---|---|---|---|---|
+| Transmitting, in a closed case at 40 °C | 40 | 0.605 | 99.0 | 59.0 | U2 on F.Cu | OVER: the hottest copper is at 99.0 °C, over 85 °C |
 selftest: study record at hw/tag-board/tag-board.physics/selftest/report.html
 loops: study record at hw/tag-board/tag-board.physics/loops/report.html
 rails: study record at hw/tag-board/tag-board.physics/rails/report.html
+thermal: study record at hw/tag-board/tag-board.physics/thermal/report.html
 ```
 
 ![A loop's page in the study record: the copper of the loop's nets on each layer, the parts of the loop,
@@ -379,6 +386,137 @@ seven. No result has been compared with a measurement yet.
 A rail takes a second or two. The two 24 mm squares above are 20 000 cells and solve in 0.3 s at
 0.25 mm; at 0.125 mm they are 78 000 cells and take 1.5 s.
 
+## Heat
+
+A regulator's tab on a pour that turned out too small, a sense resistor on an island with two vias to
+the plane, a row of LEDs on a metal-core board: how hot they run is set by the copper around them.
+Say what each part gives off and what air the board sits in. The check solves the whole board in
+steady state, every layer and every via, and reports the temperature of the copper, where the
+hottest point is, and each part's pads. Give a case a limit and the check fails when layout makes it
+worse.
+
+![A heat case's page in the study record: the temperature of the copper on each layer, the pads of
+the parts that give off the heat, and the hottest point](docs/heat-figure.png)
+
+A `[[heat]]` table is one case:
+
+```toml
+[[heat]]
+name = "Transmitting, in a closed case at 40 °C"
+watts = { "U2:2" = 0.35, "U1" = 0.25 }       # what each part gives off: a part, or pads of it
+rails = ["3V3: regulator to the module and the sensor"]    # add the heat these rails make in their copper
+ambient_C = 40               # the air around the board (default 25)
+h_W_m2K = 8                  # what each face loses to that air, per m2 and kelvin (default 10)
+junction_K_W = { "U2:2" = 30 }     # from those pads up to the junction, from the data sheet
+max_C = 85                   # the hottest copper anywhere on the board
+part_max_C = { "U2" = 125 }  # a part: its junction where one is given, else its hottest pad
+
+[thermal]                    # optional: defaults for every case, and what the board is made of
+mesh = 0.5                   # mm grid the board is cut into (default 0.5)
+plating_um = 20              # wall of a plated hole (default 20)
+laminate_W_mK = 0.3          # the laminate's conductivity (default 0.3)
+```
+
+**The heat.** A `watts` key is a part (`U1`: the heat is shared between its pads by their area) or
+pads of it (`"U2:2"`, `"Q1:5,6,7,8"`: for a part that sheds its heat through a tab or an exposed
+pad, name that pad). Take the watts from the part's losses at the load you care about: a regulator's
+drop times its current, a sense resistor's I²R, a switch's conduction and switching loss.
+`rails = true` adds the copper loss of every `[[rail]]` of the file, at the place in the copper
+where it is made; a list of names adds those rails only. Rails that describe the same copper under
+two different loads would be counted twice, so name the ones that belong to the case.
+
+**The air.** Each face of the board loses `h_W_m2K` watts per square metre for each kelvin it is
+above `ambient_C`. These are rough figures to start from, and the largest unknown in the result:
+
+| Where the board is | `h_W_m2K` | `ambient_C` |
+|---|---|---|
+| Open, still air | 10 (convection and radiation together) | the room |
+| Inside a small closed case | 5 to 8 | the air inside the case, which is warmer than the room |
+| Moving air from a fan | 25 and up | the air that reaches the board |
+| A face pressed to a cold plate or a case wall through a thermal pad | 500 to 2000 on that face | the plate |
+
+`h_top_W_m2K` and `h_bottom_W_m2K` set the two faces apart. All of these can go in `[thermal]` as
+defaults or in a case.
+
+**The limits** are `max_C` (the hottest copper), `max_rise_K` (the same, over the air) and
+`part_max_C`, where a key is a part or a pattern (`"C*" = 85`). With `junction_K_W` for a part, its
+junction is its pads' temperature plus its watts times that figure; use the data sheet's
+junction-to-board or junction-to-case (bottom) value for the pads you named.
+
+### A metal-core board
+
+KiCad's stack-up has no place for the thin insulation between the copper and the metal, so say it in
+the sidecar file:
+
+```toml
+[thermal.metal_core]
+layer = "dielectric 1"       # the stack-up layer that is the metal (found by itself when its
+                             # material is named for aluminium)
+W_mK = 150                   # the metal
+insulation_um = 100          # the layer between the copper and the metal
+insulation_W_mK = 2.0
+```
+
+Where the stack-up names a material as aluminium and the table is missing, these values are assumed
+and the result carries a note that says so. Any other material can be given a conductivity of its own:
+`materials = { "Rogers 4350B" = 0.69 }` in `[thermal]`, by the material's or the layer's name.
+
+### What is modelled, and what isn't
+
+- **The copper of every net on every layer**, cut into the cells of `mesh`. Cells on the copper's
+  edge are cut to the exact copper, as for the rails, so two nets side by side stay apart however
+  coarse the grid is, and a track narrower than a cell carries what its copper can. Copper is taken as
+  390 W/(m K).
+- **The sheets between the copper layers**, from the board's stack-up: each has one temperature per
+  cell and carries heat along itself and through itself. Where a layer has no copper, heat passes
+  from the sheet above to the sheet below.
+- **Vias and plated holes**: the copper of the barrel, with a wall of `plating_um`, between the
+  layers the hole joins.
+- **The air**: both faces of the board, copper and bare laminate alike. The edges are left out.
+- **Not modelled**: the parts' own bodies and the air they shed heat to, heat sinks, and wires and
+  connectors that carry heat off the board, all of which make the real board cooler; heating of the
+  air, which makes it warmer (give the case the air's real temperature); solder mask; anything that
+  changes with time (for a pulsed load, give the average power). Copper's resistance rises with
+  temperature, and the rails are not solved again at the temperature found: the result says so when
+  the difference matters.
+
+The answer is a steady state and an estimate. `h_W_m2K` is known to perhaps 30 %, and the rise over
+the air scales with it almost one for one, so use the check to compare layouts, to find the hot spot
+and to see how the heat leaves, and keep a margin on the limit.
+
+The copper's detail is exact on any grid, but the temperature near a small hot pad is only as sharp
+as the grid: on a coarse one it reads low. So every case is solved a second time on a grid twice as
+coarse, and the record says how far the hottest point moved. When it moves by more than 5 % of its
+rise, the result carries a note that says which `mesh` to set. `mesh_check = false` turns that off.
+
+### Checked against
+
+On 35 µm copper, each face losing 10 W/(m² K) unless said:
+
+| Case | Textbook | Solved |
+|---|---|---|
+| 0.1 W spread over a 20 mm square of pour, the same square on the other side of the board | top 12.82 K, bottom 12.18 K | 12.82, 12.18 K |
+| A strip of pour 60 × 3 mm heated at one end, air on one face: at the start, half way, the far end | 9.69, 4.99, 3.70 K (a fin) | 9.66, 5.00, 3.70 K on a 0.5 mm grid; within 0.3 % on 1 and 0.25 mm |
+| A round 2 mm source of 0.1 W in an 80 mm square of pour, one face losing 100 W/(m² K): at its edge | 3.04 K (a disc in an endless fin) | 2.93, 3.05 K on a 0.5, 0.25 mm grid |
+| The same, 3 and 10 mm from its centre | 1.79, 0.613 K | 1.78, 0.610 K on a 0.5 mm grid |
+| 0.5 W over a 20 mm square of copper on 0.1 mm of 2 W/(m K) insulation on 1.5 mm of aluminium, on a cold plate | 1.311 K | 1.311 K |
+| Two 5 mm squares of two nets 0.2 mm apart on a 1 mm grid, one heated, laminate that carries nothing | the other stays cold | the other rises less than 0.01 % as much |
+
+These run as tests. The round source shows the limit described above: on the 0.5 mm grid its edge
+reads 4 % low.
+
+On three real boards (two of four layers, one of six) the same heat was also given to the
+[KiCad_Thermal_Sim](https://github.com/poealex/KiCad_Thermal_Sim) plugin, which works from a raster
+of the copper. The hottest point is at the same pad in both. Its rise here is between 4 % below and
+12 % above the plugin's, and above it on the two boards where the hot pad stands on a small island
+of copper; the plugin's own answer for one such pad rose by 13 % when its raster was halved. On two
+of the boards the hottest rise on the default 0.5 mm grid was 2 and 4 % below the result on a
+0.25 mm grid. No result has been compared with a measurement yet.
+
+A four-layer board of 80 × 100 mm is 150 000 nodes at 0.5 mm and takes about 10 s; a six-layer
+board of 90 × 80 mm is 260 000 nodes and takes about 25 s. A grid of 0.25 mm takes five to eight
+times as long.
+
 ## Study records
 
 Each check writes a folder you can keep with the design data: `<board>.physics/<check>/` beside the
@@ -400,6 +538,10 @@ tag-board.physics/
     report.html  report.md  summary.json
     rail1_3V3__regulator_to_the_module_and_the_sensor.png      one drawing per rail,
                                                                and two per sense resistor
+    inputs/          the sidecar file
+  thermal/
+    report.html  report.md  summary.json
+    heat1_Transmitting__in_a_closed_case_at_40__C.png        one drawing per case
     inputs/          the sidecar file
 ```
 
@@ -468,15 +610,17 @@ only when a key changes meaning or goes away.
 | `--out DIR`, `--json FILE`, `-c FILE` | `status` takes these three too |
 | `--loop TEXT` | `loops`, `all`: only loops whose name contains TEXT (repeatable) |
 | `--rail TEXT` | `rails`, `all`: only rails and sense taps whose name contains TEXT (repeatable) |
+| `--case TEXT` | `thermal`, `all`: only heat cases whose name contains TEXT (repeatable) |
 | `--keep DIR` | `loops`, `all`: keep each loop's FastHenry input in DIR |
 | `--fasthenry PATH` | `loops`, `all`: the solver binary |
 | `--jobs N` | `loops`, `all`: loops solved at once (default 2) |
 
-A run narrowed with `--loop` or `--rail` prints its result and leaves the board's study record as it
-is, so that record always covers every loop and rail; with `--out DIR` the part is written there.
+A run narrowed with `--loop`, `--rail` or `--case` prints its result and leaves the board's study
+record as it is, so that record always covers every loop, rail and case; with `--out DIR` the part is
+written there.
 
-Exit code 0: every check passed. 1: a net is split, a loop, a rail or a sense tap is open or over its
-limit, or for `status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
+Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap or a heat case is open,
+in error or over its limit, or for `status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
 be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard

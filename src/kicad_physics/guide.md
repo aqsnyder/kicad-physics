@@ -12,8 +12,9 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
    that isn't there.
 3. **Try the change against the record.** `kicad-physics all BOARD.kicad_pcb --no-record` runs every
    check and, under each table, says what moved since the record in `BOARD.physics/`, without
-   touching that record. Repeat steps 2 and 3 until the layout is where you want it. `--loop TEXT`
-   or `--rail TEXT` narrows a run to the loops or rails whose name contains TEXT.
+   touching that record. Repeat steps 2 and 3 until the layout is where you want it. `--loop TEXT`,
+   `--rail TEXT` or `--case TEXT` narrows a run to the loops, rails or heat cases whose name contains
+   TEXT.
 4. **Record it.** `kicad-physics all BOARD.kicad_pcb` writes the records. Commit them in the same
    commit as the board file, so the record's board checksum matches the board beside it.
 
@@ -34,6 +35,12 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
   coarse, and `mesh_check.moved_pct` says how far the drop moved. A note `the drop moves N % between
   ...` means the copper has detail the grid does not settle (a neck, the end of a slot, a short narrow
   bridge): set the `mesh` it names for that rail and run again.
+- **Read the notes on each heat case.** A case is solved twice as well, and `the hottest point's rise
+  moves N % between ...` names the `mesh` to set. `taken as a metal core, with values that are assumed`
+  means the insulation and the metal were guessed: get them from the board's data sheet and set
+  `[thermal.metal_core]`, because the answer scales with them. `the rails were solved with their
+  copper at ...` means the copper is hot enough to raise its own loss: set `temp_C` for the rails to
+  the temperature found and run again.
 - **`open` is a finding, not an error.** The message names the hop with no copper. Either the path is
   written wrong (check each step's pads and nets) or the board does not join those pads.
 
@@ -104,6 +111,38 @@ same net as the resistor's pad: the amplifier's input pin, the power-net pad of 
 the line, or the amplifier's ground pin when it measures against ground. To fix an error, move the
 place where the sense line joins the power copper onto the resistor's pad.
 
+## Describing a heat case
+
+A `[[heat]]` table is one steady state of the board: what each part gives off, and the air it sits in.
+
+```toml
+[[heat]]
+name = "Transmitting, in a closed case at 40 °C"
+watts = { "U2:2" = 0.35, "U1" = 0.25 }       # a part, or pads of it: REF, or REF:PAD,PAD
+rails = ["3V3: regulator to the module and the sensor"]    # or true for every [[rail]] of the file
+ambient_C = 40
+h_W_m2K = 8
+junction_K_W = { "U2:2" = 30 }
+max_C = 85
+part_max_C = { "U2" = 125 }
+```
+
+Work the watts out from each part's losses at the load the case describes, and write in a comment
+where each figure came from. Give a part that sheds its heat through a tab or an exposed pad as that
+pad; a part given as `REF` shares its heat between all its pads by their area. `rails` adds the loss
+the rails make in their own copper; leave out rails that describe the same copper under another load.
+
+`h_W_m2K` is what each face of the board loses to the air per square metre and kelvin: about 10 in
+open still air, 5 to 8 inside a small closed case (with `ambient_C` the air inside the case), 25 and
+up in moving air, 500 to 2000 on a face pressed to a cold plate (`h_bottom_W_m2K` or
+`h_top_W_m2K`). It is the largest unknown: say in the case's name what you assumed, and run a second
+case with a lower figure if the margin is thin.
+
+Limits: `max_C` and `max_rise_K` for the hottest copper, `part_max_C` for parts (a junction where
+`junction_K_W` gives one for the part, else its hottest pad). Board-wide settings go in `[thermal]`:
+`mesh` (0.5), `plating_um`, `laminate_W_mK` (0.3), `materials`, and `[thermal.metal_core]` for a
+metal-core board (`layer`, `W_mK`, `insulation_um`, `insulation_W_mK`).
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -120,11 +159,12 @@ key changes meaning or goes away.
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
 | `senses[]` | per sense table: `name`, `status`, `resistor`, `mOhm`, `current_A`, `ideal_mV` (the resistor's own drop), `error_mV` (what the copper adds), `error_pct`, `reads_as_mOhm`, `max_error_pct`, `over[]`, `notes[]`, and `sides[]` (`net`, `tap`, `error_mV`, `path_mOhm`, `rail`: that side solved as a rail, `plot`) |
-| `loops_since`, `rails_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop or rail `change` (`same`, `moved`, `new`) with `was_L_nH` or `was_drop_mV`, and `was_status` |
+| `heat[]` | per heat case: `name`, `status` (`ok`, `over`, `error`), `ambient_C`, `h_top_W_m2K`, `h_bottom_W_m2K`, `heat_W` (all the heat in the case), `parts_W`, `copper_W` and `rails[]` (`name`, `W`, `current_A`) when rails are in it, `hottest_C` and `rise_K` (the hottest copper), `hottest` (`layer`, `x`, `y`, `near`: the part, `pad`), `sources[]` (`name`, `W`, `pads`, `C`: its pads on average, `hottest_C`, `junction_C` with `junction_K_W`), `parts[]` (the ten hottest: `ref`, `C`), `part_limits[]` (`ref`, `C`, `limit_C`, `of`: `junction` or `pads`), `out_top_W`, `out_bottom_W`, `mesh_mm`, `nodes`, `mesh_check` (`mesh_mm`, `hottest_C`, `moved_pct`), the limits that were set (`max_C`, `max_rise_K`, `part_max_C`), `over[]`, `notes[]`, `detail` (why, when `error`), `plot` |
+| `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
-`report.md` is the same record as text. Each loop has a PNG that shows the copper the model used, and
-each rail one that maps the current density and the voltage drop over its copper: look at it when a
-number surprises you. `peak_at` and `vias[]` give board coordinates in mm, so you can go to the place
+`report.md` is the same record as text. Each loop has a PNG that shows the copper the model used,
+each rail one that maps the current density and the voltage drop over its copper, and each heat case
+one that maps the temperature of every copper layer: look at it when a number surprises you. `peak_at` and `vias[]` give board coordinates in mm, so you can go to the place
 in the layout.
 
 ## What the numbers leave out
@@ -141,6 +181,12 @@ Pads named in a rail are each held at one voltage; every other pad is plain copp
 pads of a sense resistor, so a sense error is the copper outside the pads only. A fault result assumes
 no heat leaves the copper.
 
+A heat case is a steady state with the air you gave it. The parts' bodies, heat sinks, and the wires
+and connectors that carry heat away are not in it, which makes the real board cooler; the air inside
+a case warms up, which makes it hotter unless `ambient_C` is that air. The rise over the air scales
+almost one for one with `h_W_m2K`, which is known to perhaps 30 %. A pulsed load is taken at the
+average power you give it.
+
 No result here has been checked on a bench for your board: compare layouts of the same loop or rail
 with it, and treat the absolute value as an estimate.
 
@@ -153,5 +199,6 @@ with it, and treat the absolute value as an estimate.
 
 ## Exit codes
 
-0: every check passed. 1: a net is split, a loop, a rail or a sense tap is open or over its limit, or
-(`status`) a record is missing, failing or out of date. 2: the board, the sidecar file or the solver couldn't be used.
+0: every check passed. 1: a net is split, or a loop, a rail, a sense tap or a heat case is open, in
+error or over its limit, or (`status`) a record is missing, failing or out of date. 2: the board, the
+sidecar file or the solver couldn't be used.
