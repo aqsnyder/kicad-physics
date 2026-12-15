@@ -176,9 +176,14 @@ def loop(board, copper, model, result, path):
     # ---- title, result and legend
     fig.text(left, down(0.32), result["name"], fontsize=13, color=INK, weight="bold", va="center")
     line = f"L = {result['L_nH']:.1f} nH at {result['freq_Hz'] / 1e6:g} MHz     R = {result['R_mOhm']:.0f} mΩ"
-    if result.get("max_nH") is not None:
+    shoot = result.get("switching", {}).get("overshoot_V")
+    if shoot is not None:
+        line += f"     overshoot {shoot:.1f} V"
+    limits = [f"{float(result[k]):g} {unit}" for k, unit in (("max_nH", "nH"), ("max_overshoot_V", "V"))
+              if result.get(k) is not None]
+    if limits:
         ok = result["status"] == "ok"
-        sub = fig.text(left, down(0.64), line + f"     limit {float(result['max_nH']):g} nH", fontsize=10.5, color=INK,
+        sub = fig.text(left, down(0.64), line + "     limit " + ", ".join(limits), fontsize=10.5, color=INK,
                        va="center")
         fig.canvas.draw()
         right = sub.get_window_extent().x1 / fig.bbox.width

@@ -130,3 +130,36 @@ def test_a_run_says_how_far_each_loop_moved_since_the_record(tmp_path, capsys):
     assert "- big loop:" in (tmp_path / "t.physics" / "loops" / "report.md").read_text()
     assert cli.main(["status", str(board_file)]) == 1          # recorded, current, and failing
     assert "| loops |" in (out := capsys.readouterr().out) and "FAIL" in out and "STALE" not in out
+
+
+def test_a_loop_with_its_switching_edge(tmp_path, capsys):
+    board_file = tmp_path / "t.kicad_pcb"
+    board_file.write_text(rectangle_loop())
+    edge = 'current_A = 2\nedge_ns = 5\nnode_pF = 100\nswitch_kHz = 400\n'
+    (tmp_path / "t.physics.toml").write_text(SIDECAR + edge + "max_overshoot_V = 60\n")
+    assert cli.main(["loops", str(board_file)]) == 0
+    out = capsys.readouterr().out
+    assert "| Loop | L (nH) | Limit (nH) | R (mΩ) | Overshoot (V) | Limit (V) | Ring (MHz) | Result |" in out
+    (r,) = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())["loops"]
+    sw, l = r["switching"], r["L_nH"]
+    assert sw["spike_V"] == pytest.approx(l * 2 / 5, abs=0.01) and sw["energy_nJ"] == pytest.approx(2 * l, abs=0.01)
+    assert sw["ring_MHz"] == pytest.approx(1e-6 / (2 * math.pi * math.sqrt(l * 1e-9 * 100e-12)), abs=0.06)
+    assert sw["loss_mW"] == pytest.approx(2 * l * 0.4, abs=0.01) and r["over"] == [] and r["status"] == "ok"
+    md = (tmp_path / "t.physics" / "loops" / "report.md").read_text()
+    assert "Overshoot of the switch node at turn-off" in md and "a snubber's starting value" in md
+    (tmp_path / "t.physics.toml").write_text(SIDECAR + edge + "max_overshoot_V = 20\n")
+    assert cli.main(["loops", str(board_file), "--no-record"]) == 1         # within max_nH, over the volts
+    assert "OVER LIMIT" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("lines, says", [
+    ("edge_ns = 5\n", "needs current_A"),
+    ("current_A = 2\nmax_overshoot_V = 20\n", "max_overshoot_V needs edge_ns"),
+    ("current_A = 2\nedge_ns = 0\n", "edge_ns must be a number above zero"),
+    ('current_A = "2 A"\n', "current_A must be a number above zero"),
+])
+def test_a_switching_edge_that_cannot_be_read_is_an_error(tmp_path, capsys, lines, says):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR + lines)
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb"), "--no-record"]) == 1
+    assert "ERROR" in (out := capsys.readouterr().out) and says in out

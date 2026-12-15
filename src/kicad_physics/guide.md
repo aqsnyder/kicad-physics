@@ -61,6 +61,13 @@ port's first pad. Each step must end on the net the next one starts on.
 To set a limit on an existing layout, measure first (no `max_nH`), then set `max_nH` a little above
 the measured value, so a later change that makes the loop worse fails the check.
 
+When you know what switches in the loop, add `current_A` (the current the switch turns off), `edge_ns`
+(how long it takes to fall), `node_pF` (the capacitance of the switch node) and `switch_kHz`. The
+result then carries the overshoot of the switch node at turn-off, the ring frequency, the resistance
+that damps it and the energy lost, and `max_overshoot_V` is a limit in volts. Take the figures from the
+data sheets; do not guess them, and leave them out when you have none: the inductance alone is still
+a result.
+
 ## Naming a rail
 
 A rail goes in `BOARD.physics.toml` as a `[[rail]]` table. It is the copper of one net, between the
@@ -155,7 +162,8 @@ key changes meaning or goes away.
 | `sidecar.sha256` | the sidecar file it was made from |
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
 | `selftest.notes[]` | what the reader did not read |
-| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `max_nH`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
+| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `max_nH`, `max_overshoot_V`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
+| `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V` |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
 | `senses[]` | per sense table: `name`, `status`, `resistor`, `mOhm`, `current_A`, `ideal_mV` (the resistor's own drop), `error_mV` (what the copper adds), `error_pct`, `reads_as_mOhm`, `max_error_pct`, `over[]`, `notes[]`, and `sides[]` (`net`, `tap`, `error_mV`, `path_mOhm`, `rail`: that side solved as a rail, `plot`) |

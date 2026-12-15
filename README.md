@@ -165,6 +165,37 @@ at 2 to 6 nH; tens of nH means the parts are spread out or the return path is cu
 
 `R` is the copper's AC resistance at `freq`.
 
+### In volts and megahertz
+
+A loop that also says what switches in it is reported in the units you see on a scope:
+
+```toml
+[[loop]]
+name = "EPD boost: Q2, D1, VGH cap C14"
+port = "Q2:3-2"
+path = ["R2:1-2", "C14:2-1", "D1:1-2"]
+current_A = 1.5              # the current the switch turns off
+edge_ns = 8                  # how long that current takes to fall
+node_pF = 120                # the capacitance of the switch node: the switch's output, the diode, the copper
+switch_kHz = 600             # how often
+max_overshoot_V = 6          # optional limit, beside or in place of max_nH
+```
+
+| Reported | It is | From |
+|---|---|---|
+| L × dI/dt | the voltage across the loop while the current falls in a straight line | `current_A`, `edge_ns` |
+| Ring | the frequency the loop rings at against the node, 1 / (2π√(LC)) | `node_pF` |
+| Damping resistance | √(L/C): the value a snubber's resistor starts from | `node_pF` |
+| Overshoot | how far the switch node rises above its rail at turn-off | `edge_ns`, `node_pF`, or both |
+| Energy | L I² / 2, lost at every turn-off, and in mW with `switch_kHz` | `current_A` |
+
+With `edge_ns` alone the overshoot is L × dI/dt. With `node_pF` the node rings, and the overshoot is
+the first peak of that ringing with nothing to damp it: I × √(L/C) when the current stops at once,
+less when the edge is slow against the ring, and never more than twice L × dI/dt. Every figure comes
+from the copper's inductance alone, so the parts' own inductance adds to it; the real peak is
+somewhat lower than an undamped one. Take the times and the capacitance from the data sheets at the
+voltage the node sits at, or from a scope: the ring frequency of a built board gives back L × C.
+
 ### What is modelled, and what isn't
 
 - **Tracks and arcs**: every one on the loop's nets, board-wide, cut where tracks, vias and pads meet.
@@ -198,7 +229,8 @@ Each of these is written into the result as a note, so you can see when a number
 | The same track with the return 5 mm away on the same layer | | 37.8 nH |
 | A 20 mm track over a pour that is cut in two but for a 0.2 mm neck | whole pour: 15.7 nH | 20.7 nH |
 
-These run as tests (`pytest`); they skip where `fasthenry` isn't installed.
+These run as tests (`pytest`); they skip where `fasthenry` isn't installed. The overshoot formula is
+tested against the same circuit stepped through time.
 
 Mesh size, on the last case: 21.1 nH at 1 mm, 20.7 at 0.5, 20.2 at 0.25. Solve time grows fast with
 the grid (0.1 s, 0.1 s and 11 s here; the whole pour has twice the filaments and takes 4 s at 0.5 mm

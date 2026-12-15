@@ -160,12 +160,77 @@ def slug(name):
     return "".join(c if c.isalnum() else "_" for c in name).strip("_") or "loop"
 
 
+EDGE = ("current_A", "edge_ns", "node_pF", "switch_kHz")
+
+
+def edge_inputs(lp):
+    """The loop's switching entries, checked: {} when it has none. Raises ValueError with what is wrong."""
+    given = {k: lp[k] for k in EDGE if lp.get(k) is not None}
+    lim = lp.get("max_overshoot_V")
+    for k, v in list(given.items()) + ([("max_overshoot_V", lim)] if lim is not None else []):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+            raise ValueError(f"{k} must be a number above zero, not {v!r}")
+    if (given or lim is not None) and "current_A" not in given:
+        raise ValueError("the loop needs current_A, the current the switch turns off, for "
+                         + ", ".join([k for k in given] + (["max_overshoot_V"] if lim is not None else [])))
+    if lim is not None and "edge_ns" not in given and "node_pF" not in given:
+        raise ValueError("max_overshoot_V needs edge_ns (how fast the current falls) or node_pF (the "
+                         "capacitance of the switch node), or both")
+    return {k: float(v) for k, v in given.items()}
+
+
+def at_the_edge(sw, l_nh):
+    """What a loop of `l_nh` does when the switch in it turns off `current_A`. The units fall out whole:
+    nH x A / ns = V, nH x A x A = nJ, nJ x kHz = uW.
+
+    energy_nJ    what the loop holds, L I2 / 2. It is lost at every turn-off (loss_mW with switch_kHz).
+    spike_V      L x I / edge_ns: the voltage across the loop while the current falls in a straight line.
+    ring_MHz     the loop against the capacitance of the switch node, 1 / (2 pi sqrt(L C)).
+    ring_ohm     sqrt(L / C): the resistance that damps that ringing, where a snubber's resistor starts.
+    overshoot_V  how far the node rises above its rail. With edge_ns alone it is spike_V. With node_pF
+                 the node rings, with nothing to damp it, and the first peak is
+                 2 L I / T x sin(w T / 2) while the edge T is shorter than half a ring period and
+                 2 L I / T after that; with no edge_ns the current stops at once and the peak is
+                 I x sqrt(L / C).
+    """
+    i, t, c, f = sw["current_A"], sw.get("edge_ns"), sw.get("node_pF"), sw.get("switch_kHz")
+    out = {"energy_nJ": round(0.5 * l_nh * i * i, 2)}
+    if f is not None:
+        out["loss_mW"] = round(out["energy_nJ"] * f * 1e-3, 3)
+    if t is not None:
+        out["spike_V"] = round(l_nh * i / t, 2)
+    if c is not None:
+        w = 1.0 / math.sqrt(l_nh * 1e-9 * c * 1e-12)            # rad/s
+        z = math.sqrt(1e3 * l_nh / c)
+        out.update(ring_MHz=round(w / (2 * math.pi) / 1e6, 1), ring_ohm=round(z, 2))
+        if t is None:
+            peak = i * z
+        else:
+            x = w * t * 1e-9
+            peak = 2 * l_nh * i / t * (math.sin(x / 2) if x < math.pi else 1.0)
+        out["overshoot_V"] = round(peak, 2)
+    elif t is not None:
+        out["overshoot_V"] = out["spike_V"]
+    return out
+
+
+def limited(r):
+    return r.get("max_nH") is not None or r.get("max_overshoot_V") is not None
+
+
 def prepare(b, lp, cfg, copper=None):
     """Read one [[loop]] table `lp` of the sidecar file `cfg` and build its model.
     Returns (result so far, Model or None)."""
     freq = float(lp.get("freq", cfg.get("freq", 1e7)))
     res = {"name": lp.get("name", lp.get("port", "?")), "port": lp.get("port"), "path": lp.get("path", []),
            "freq_Hz": freq, "max_nH": lp.get("max_nH")}
+    try:
+        sw = edge_inputs(lp)
+    except ValueError as e:
+        res.update(status="error", detail=str(e))
+        return res, None
+    if sw:
+        res.update(switching=sw, max_overshoot_V=lp.get("max_overshoot_V"))
     try:
         m = build(b, lp["port"], lp["path"], freq=freq, margin=float(lp.get("margin", cfg.get("margin", 4.0))),
                   mesh=float(lp.get("mesh", cfg.get("mesh", 0.5))), copper=copper)
@@ -187,8 +252,16 @@ def solve(res, m, binary=None, keep=None):
     kp = Path(keep) / (slug(res["name"]) + ".inp") if keep else None
     r, l = fasthenry.solve(m.text, res["freq_Hz"], binary, keep=kp)
     res.update(L_nH=round(l * 1e9, 2), R_mOhm=round(r * 1e3, 1))
-    lim = res["max_nH"]
-    res["status"] = "ok" if lim is None or res["L_nH"] <= float(lim) else "over"
+    over = []
+    if res["max_nH"] is not None and res["L_nH"] > float(res["max_nH"]):
+        over.append("max_nH")
+    if "switching" in res:
+        res["switching"].update(at_the_edge(res["switching"], res["L_nH"]))
+        lim = res.get("max_overshoot_V")
+        if lim is not None and res["switching"]["overshoot_V"] > float(lim):
+            over.append("max_overshoot_V")
+    res["over"] = over
+    res["status"] = "over" if over else "ok"
     return res
 
 
@@ -197,16 +270,64 @@ def run(b, lp, cfg, binary=None, keep=None, copper=None):
     return solve(*prepare(b, lp, cfg, copper), binary=binary, keep=keep)
 
 
-def table(results):
-    rows = ["| Loop | L (nH) | Limit (nH) | R (mΩ) | Result |", "|---|---|---|---|---|"]
+def _num(v, fmt="{:.1f}"):
+    return "–" if v is None else fmt.format(float(v))
+
+
+def head(results):
+    """The columns of the loops table: the switching ones only when a loop gives its current."""
+    edge = any("switching" in r for r in results)
+    return ["Loop", "L (nH)", "Limit (nH)", "R (mΩ)"] + (
+        ["Overshoot (V)", "Limit (V)", "Ring (MHz)"] if edge else []) + ["Result"]
+
+
+def rows(results):
+    edge = any("switching" in r for r in results)
+    out = []
     for r in results:
-        lim = "–" if r.get("max_nH") is None else f"{float(r['max_nH']):g}"
+        sw = r.get("switching", {})
+        cells = [r["name"], _num(r.get("L_nH")), _num(r.get("max_nH"), "{:g}"), _num(r.get("R_mOhm"), "{:.0f}")]
+        if edge:
+            cells += [_num(sw.get("overshoot_V")), _num(r.get("max_overshoot_V"), "{:g}"),
+                      _num(sw.get("ring_MHz"), "{:.0f}")]
         if "L_nH" in r:
-            word = {"ok": "ok" if r.get("max_nH") is not None else "measured", "over": "OVER LIMIT"}[r["status"]]
-            rows.append(f"| {r['name']} | {r['L_nH']:.1f} | {lim} | {r['R_mOhm']:.0f} | {word} |")
+            cells.append({"ok": "ok" if limited(r) else "measured", "over": "OVER LIMIT"}[r["status"]])
         else:
-            rows.append(f"| {r['name']} | – | {lim} | – | {r['status'].upper()}: {r['detail']} |")
-    return "\n".join(rows)
+            cells.append(f"{r['status'].upper()}: {r['detail']}")
+        out.append(cells)
+    return out
+
+
+def table(results):
+    h = head(results)
+    return "\n".join(["| " + " | ".join(h) + " |", "|" + "---|" * len(h)]
+                     + ["| " + " | ".join(c) + " |" for c in rows(results)])
+
+
+def edge_rows(r):
+    """The switching edge of a solved loop as rows for its table of facts."""
+    sw = r.get("switching")
+    if not sw or "energy_nJ" not in sw:
+        return []
+    out = [["Current the switch turns off", f"{sw['current_A']:g} A"]]
+    if "edge_ns" in sw:
+        out += [["Time the current takes to fall", f"{sw['edge_ns']:g} ns"],
+                ["L × dI/dt across the loop", f"{sw['spike_V']:.1f} V"]]
+    if "node_pF" in sw:
+        out += [["Capacitance of the switch node", f"{sw['node_pF']:g} pF"],
+                ["It rings at", f"{sw['ring_MHz']:.0f} MHz"],
+                ["Resistance that damps it (a snubber's starting value)", f"{sw['ring_ohm']:.1f} Ω"]]
+    if "overshoot_V" in sw:
+        lim = r.get("max_overshoot_V")
+        how = ("the first peak of the ringing, with nothing to damp it" if "node_pF" in sw
+               else "L × dI/dt; give `node_pF` for the ringing")
+        out.append(["Overshoot of the switch node at turn-off",
+                    f"{sw['overshoot_V']:.1f} V" + (f" (limit {float(lim):g} V)" if lim is not None else "")
+                    + f": {how}"])
+    out.append(["Energy the loop holds", f"{sw['energy_nJ']:.1f} nJ, lost at every turn-off"])
+    if "loss_mW" in sw:
+        out.append(["Lost at", f"{sw['switch_kHz']:g} kHz: {sw['loss_mW']:.2f} mW"])
+    return out
 
 
 WORDS = {"ok": "ok", "over": "over the limit", "open": "open", "error": "in error"}
@@ -262,16 +383,16 @@ def headline(results):
     """One sentence for the top of the record."""
     n = len(results)
     bad = [r for r in results if r["status"] != "ok"]
-    limited = [r for r in results if r.get("max_nH") is not None]
+    lim = [r for r in results if limited(r)]
     if bad:
         return f"{len(bad)} of {n} loops are open or over the limit" if n != 1 else "The loop is open or over its limit"
     if n == 1:
-        return "The loop is closed and within its limit" if limited else "The loop is closed; no limit is set for it"
-    if len(limited) == n:
+        return "The loop is closed and within its limit" if lim else "The loop is closed; no limit is set for it"
+    if len(lim) == n:
         return f"All {n} loops are closed and within their limits"
-    if not limited:
+    if not lim:
         return f"All {n} loops are closed; no limits are set, so the values are measurements only"
-    return f"All {n} loops are closed, and the {len(limited)} with a limit are within it"
+    return f"All {n} loops are closed, and the {len(lim)} with a limit are within it"
 
 
 def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, moved=None):
@@ -287,12 +408,13 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, mo
               ("p", "Loop inductance at the copper: each part in a loop is replaced by a short between its pads, and "
                     "the tracks, vias and poured copper between the parts are solved as they are drawn in the board "
                     "file. Package and capacitor inductance come on top."),
-              ("table", ["Loop", "L (nH)", "Limit (nH)", "R (mΩ)", "Result"], [
-                  [r["name"], f"{r['L_nH']:.1f}" if "L_nH" in r else "–",
-                   "–" if r.get("max_nH") is None else f"{float(r['max_nH']):g}",
-                   f"{r['R_mOhm']:.0f}" if "R_mOhm" in r else "–",
-                   {"ok": "ok" if r.get("max_nH") is not None else "measured", "over": "OVER LIMIT"}.get(
-                       r["status"], r["status"].upper())] for r in results])]
+              ("table", head(results), [c[:-1] + [c[-1].split(":")[0]] for c in rows(results)])]
+    if any("switching" in r for r in results):
+        blocks.append(("p", "Overshoot is how far the switch node rises above its rail when the switch turns the "
+                            "loop's current off, and the ring is the loop against the capacitance of that node. "
+                            "Both are estimates from the copper's inductance alone: the current is taken to fall in "
+                            "a straight line and nothing damps the ringing, so the real first peak is a little "
+                            "lower, and the parts' own inductance raises it."))
     lines = since_lines(moved, results)
     if lines:
         blocks.append(("p", lines[0]))
@@ -316,7 +438,7 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, mo
             ["Solved at", f"{r['freq_Hz'] / 1e6:g} MHz"],
             ["Pours meshed", f"on a {m.mesh:g} mm grid, in a box {m.margin:g} mm around the loop's pads "
                              f"({x1 - x0:.1f} x {y1 - y0:.1f} mm)"],
-            ["Model", f"{m.filaments} filaments, kept as `inputs/{stem}.inp`"]]))
+            ["Model", f"{m.filaments} filaments, kept as `inputs/{stem}.inp`"]] + edge_rows(r)))
         if m.notes:
             blocks.append(("list", m.notes))
     blocks += [("h", "Where this came from"),
