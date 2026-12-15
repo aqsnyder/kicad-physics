@@ -150,6 +150,20 @@ Limits: `max_C` and `max_rise_K` for the hottest copper, `part_max_C` for parts 
 `mesh` (0.5), `plating_um`, `laminate_W_mK` (0.3), `materials`, and `[thermal.metal_core]` for a
 metal-core board (`layer`, `W_mK`, `insulation_um`, `insulation_W_mK`).
 
+## Screening the return paths
+
+`kicad-physics returns BOARD.kicad_pcb` needs nothing written: it lists the tracks that cross a split
+or a gap in the plane next to them or run off its edge, and the layer changes with no via or
+capacitor close by to take the return across. Each row has a number, and the same number is on the
+layer's drawing. Read the "What was taken as a plane" table first: if a pour is listed there that is
+no return plane, name the real ones in `planes`.
+
+The list treats every net alike, so decide per row. Fix the fast and the sensitive ones (clocks, USB,
+SPI, an analogue input). For a row you have looked at and can live with, put its net under `accept`,
+or under `ignore` if the net should never be screened, and say why in a comment beside it. Then set
+`max_listed = 0` in `[returns]`, so that a later layout fails when it adds a place nobody has looked
+at. To put a number on a row, name the loop it opens in a `[[loop]]` table.
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -168,6 +182,8 @@ key changes meaning or goes away.
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
 | `senses[]` | per sense table: `name`, `status`, `resistor`, `mOhm`, `current_A`, `ideal_mV` (the resistor's own drop), `error_mV` (what the copper adds), `error_pct`, `reads_as_mOhm`, `max_error_pct`, `over[]`, `notes[]`, and `sides[]` (`net`, `tap`, `error_mV`, `path_mOhm`, `rail`: that side solved as a rail, `plot`) |
 | `heat[]` | per heat case: `name`, `status` (`ok`, `over`, `error`), `ambient_C`, `h_top_W_m2K`, `h_bottom_W_m2K`, `heat_W` (all the heat in the case), `parts_W`, `copper_W` and `rails[]` (`name`, `W`, `current_A`) when rails are in it, `hottest_C` and `rise_K` (the hottest copper), `hottest` (`layer`, `x`, `y`, `near`: the part, `pad`), `sources[]` (`name`, `W`, `pads`, `C`: its pads on average, `hottest_C`, `junction_C` with `junction_K_W`), `parts[]` (the ten hottest: `ref`, `C`), `part_limits[]` (`ref`, `C`, `limit_C`, `of`: `junction` or `pads`), `out_top_W`, `out_bottom_W`, `mesh_mm`, `nodes`, `mesh_check` (`mesh_mm`, `hottest_C`, `moved_pct`), the limits that were set (`max_C`, `max_rise_K`, `part_max_C`), `over[]`, `notes[]`, `detail` (why, when `error`), `plot` |
+| `returns` | the return-path screen: `status` (`ok`, `over`, `error`), `findings[]` (`n`, `kind` (`split`, `gap`, `off`, `via`), `net`, `layer`, `x`, `y`, `what`, `run_mm` (no plane for), `way_mm` (round a gap), `far_mm` (to the nearest return via or part), `accepted`), `listed`, `accepted`, `max_listed`, `counts`, `track_mm`, `off_mm`, `layers[]`, `planes[]`, `layer_changes` (`judged`, `median_mm`, `worst_mm`), `settings`, `notes[]`, `plots[]` |
+| `returns_since` | `new[]` and `gone[]`: places listed now and not in the record before, and the other way round, by `kind`, `net` and `layer` |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
 `report.md` is the same record as text. Each loop has a PNG that shows the copper the model used,
@@ -195,6 +211,10 @@ a case warms up, which makes it hotter unless `ambient_C` is that air. The rise 
 almost one for one with `h_W_m2K`, which is known to perhaps 30 %. A pulsed load is taken at the
 average power you give it.
 
+The return-path screen judges the copper's shape and nothing else. It does not know which nets are
+fast, it counts a plane only on the next copper layer up or down, and its thresholds are judgement.
+A clean screen does not make a board quiet, and a listed row is a place to look, not a fault.
+
 No result here has been checked on a bench for your board: compare layouts of the same loop or rail
 with it, and treat the absolute value as an estimate.
 
@@ -208,5 +228,6 @@ with it, and treat the absolute value as an estimate.
 ## Exit codes
 
 0: every check passed. 1: a net is split, or a loop, a rail, a sense tap or a heat case is open, in
-error or over its limit, or (`status`) a record is missing, failing or out of date. 2: the board, the
+error or over its limit, or the return-path screen lists more than `max_listed`, or (`status`) a
+record is missing, failing or out of date. 2: the board, the
 sidecar file or the solver couldn't be used.

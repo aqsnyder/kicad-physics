@@ -4,6 +4,7 @@
     kicad-physics loops board.kicad_pcb        loop inductance of the loops named in board.physics.toml
     kicad-physics rails board.kicad_pcb        DC drop, heat, current density and via current of its rails
     kicad-physics thermal board.kicad_pcb      how hot the board and its parts get, for each case of heat
+    kicad-physics returns board.kicad_pcb      where a track's return current cannot follow it in the plane
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
     kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
     kicad-physics guide                        how to run a study, for a person or an agent
@@ -14,7 +15,8 @@ Each check prints a Markdown table and writes a study record (report, plots, num
 also says what has changed since it.
 
 Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail or a heat case is open,
-in error or over a limit), or for status, a record is missing, failing or out of date. 2: the board, the
+in error or over a limit; more return-path findings than allowed), or for status, a record is missing, failing
+or out of date. 2: the board, the
 sidecar file or a solver couldn't be used.
 """
 import argparse
@@ -25,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import loop, rail, selftest, sense, thermal
+from .checks import loop, rail, returns, selftest, sense, thermal
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -197,6 +199,19 @@ def do_thermal(run):
     return results, moved, page
 
 
+def do_returns(run):
+    res, draw = returns.run(run.board, run.copper, run.cfg)
+    moved = returns.since(run.previous("returns"), res, run.prov["board"]["sha256"]) if res["status"] != "error" else None
+    print(returns.table(res))
+    for note in res.get("notes", []):
+        print(f"note: {note}", file=sys.stderr)
+    if moved is not None:
+        print("\n" + "\n".join(returns.since_lines(moved)))
+    folder = run.folder("returns")
+    page = returns.write_record(folder, run.board, res, draw, run.prov, run.cpath, moved) if folder else None
+    return res, moved, page
+
+
 def cmd_selftest(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -239,6 +254,17 @@ def cmd_thermal(a, argv):
     return 0 if ok else 1
 
 
+def cmd_returns(a, argv):
+    run = Run(a, argv, need_sidecar=False)
+    res, moved, page = do_returns(run)
+    ok = res["status"] == "ok"
+    summary = dict(run.prov, check="returns", status="ok" if ok else "fail", returns=res)
+    if moved is not None:
+        summary["returns_since"] = moved
+    run.done(summary, [("returns", page)])
+    return 0 if ok else 1
+
+
 def cmd_all(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -278,6 +304,16 @@ def cmd_all(a, argv):
         pages.append(("thermal", page))
     else:
         print("note: no [[heat]] tables in the sidecar file, so the thermal check has nothing to do", file=sys.stderr)
+    if "returns" in run.cfg:
+        print()
+        res, moved, page = do_returns(run)
+        summary["returns"] = res
+        if moved is not None:
+            summary["returns_since"] = moved
+        ok = ok and res["status"] == "ok"
+        pages.append(("returns", page))
+    else:
+        print("note: no [returns] table in the sidecar file, so the return paths are not screened", file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -295,6 +331,8 @@ def cmd_status(a, argv):
     rows, ok, out = [], True, {}
     checks = ["selftest"] + [name for name, tables in (("loops", ("loop",)), ("rails", ("rail", "sense")),
                                                        ("thermal", ("heat",))) if any(cfg.get(t) for t in tables)]
+    if "returns" in cfg:
+        checks.append("returns")
     for check in checks:
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
@@ -378,6 +416,11 @@ def parser():
                       "Solve each case in the sidecar file's [[heat]] tables in steady state: the temperature of "
                       "the copper with the parts giving off the watts the case says, the hottest point, and each "
                       "part's pads.", cmd_thermal))
+    check("returns", "where a track's return current cannot follow it in the plane",
+          "Screen the copper for return paths: tracks that cross a split or a gap in the plane next to them, run "
+          "off its edge, or change layer far from a via that lets the return change plane too. Needs no sidecar "
+          "file; a [returns] table in it sets what counts as a plane, which nets to screen and the limit.",
+          cmd_returns)
     p = check("all", "the self-test, then every check the sidecar file defines",
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)

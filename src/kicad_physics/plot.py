@@ -578,3 +578,83 @@ def heat(board, sv, result, path):
                ncol=1, frameon=False, fontsize=8.5, labelcolor=INK2, handlelength=1.6)
     fig.savefig(path, facecolor=SURFACE)
     return path
+
+
+@_styled
+def returns(board, row, drawn, found, path):
+    """Draw one layer of the return-path screen: the planes next to it, its screened tracks, and every
+    stretch with no plane under it, the listed ones numbered as in the table. Saved as a PNG."""
+    from matplotlib import patheffects
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    under = shapely.unary_union([r.union for r in drawn["refs"]])
+    xs = [p[0] for pts in board.edge for p in pts]
+    ys = [p[1] for pts in board.edge for p in pts]
+    bx0, by0, bx1, by1 = shapely.union_all([under, *drawn["lines"]]).bounds
+    x0, x1, y0, y1 = min([bx0, *xs]), max([bx1, *xs]), min([by0, *ys]), max([by1, *ys])
+    pad = 0.03 * max(x1 - x0, y1 - y0)
+    x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
+    left, right, head, foot = 0.75, 0.3, 1.25, 1.2
+    aw = 9.5
+    ah = aw * (y1 - y0) / (x1 - x0)
+    if ah > 9.0:
+        aw, ah = aw * 9.0 / ah, 9.0
+    width, height = max(left + aw + right, 8.5), head + ah + foot
+    fig = Figure(figsize=(width, height), dpi=150, facecolor=SURFACE)
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes([left / width, foot / height, aw / width, ah / height])
+    _draw(ax, under, facecolor=IDLE, zorder=1)
+    for pts in board.edge:
+        ax.plot([q[0] for q in pts], [q[1] for q in pts], color=INK2, linewidth=0.7, zorder=2)
+    per_pt = (x1 - x0) / (aw * 72)                  # mm per point
+
+    def stroke(geom, **kw):
+        for g in getattr(geom, "geoms", [geom]):
+            if g.geom_type == "LineString":
+                x, y = g.xy
+                ax.plot(x, y, solid_capstyle="round", **kw)
+    for line in drawn["lines"]:
+        stroke(line, color=INK2, linewidth=0.55, zorder=3)
+    for geom, listed in drawn["runs"]:
+        stroke(geom, color=CRITICAL if listed else "#f47230", linewidth=2.6 if listed else 1.1, zorder=5 if listed else 4)
+    halo = [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]
+    taken = []
+    for f in found:
+        if f["kind"] == "via":
+            ax.plot([f["x"]], [f["y"]], marker="o", markersize=9, markerfacecolor="none", markeredgecolor=CRITICAL,
+                    markeredgewidth=1.6, zorder=6)
+        text = str(f["n"])
+        w, h = 0.62 * 8.5 * len(text) * per_pt, 1.2 * 8.5 * per_pt
+        cx, cy = f["x"] + 5 * per_pt + w / 2, f["y"] - 5 * per_pt - h / 2
+        for _ in range(12):                         # a number that would sit on another moves up and along
+            if not any(abs(cx - tx) < (w + tw) / 2 and abs(cy - ty) < (h + th) / 2 for tx, ty, tw, th in taken):
+                break
+            cx, cy = cx + 0.35 * w, cy - 0.8 * h
+        taken.append((cx, cy, w, h))
+        ax.text(cx, cy, text, fontsize=8.5, color=INK, weight="bold", ha="center", va="center", path_effects=halo,
+                zorder=7, clip_on=True)
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y1, y0)                             # y runs down, as in KiCad
+    _frame(ax, "", ylabel=True)
+
+    down = lambda inches: 1 - inches / height       # noqa: E731
+    fig.text(left / width, down(0.32), f"Return paths: {row['layer']}", fontsize=13, color=INK, weight="bold",
+             va="center")
+    pct = 100 * row["off_mm"] / row["track_mm"] if row["track_mm"] else 0
+    n = len(found)
+    fig.text(left / width, down(0.64), f"planes on {' and '.join(row['planes'])}     {row['track_mm']:,.0f} mm of track"
+             f"     {row['off_mm']:,.1f} mm ({pct:.0f} %) with no plane under it     "
+             + (f"{n} place{'s' if n != 1 else ''} listed" if n else "nothing listed"), fontsize=10.5, color=INK,
+             va="center")
+    keys = [Patch(facecolor=IDLE, label="plane copper on the layer above or below"),
+            Line2D([], [], color=INK2, linewidth=0.8, label="track with a plane under it"),
+            Line2D([], [], color=CRITICAL, linewidth=2.6, label="no plane under it: listed, with its number"),
+            Line2D([], [], color="#f47230", linewidth=1.1, label="no plane under it: too short to list"),
+            Line2D([], [], linestyle="none", marker="o", markersize=8, markerfacecolor="none",
+                   markeredgecolor=CRITICAL, markeredgewidth=1.6, label="layer change with no return path close by")]
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left / width, 0.08 / height), ncol=2, frameon=False,
+               fontsize=8.5, labelcolor=INK2, handlelength=1.8, columnspacing=1.6)
+    fig.savefig(path, facecolor=SURFACE)

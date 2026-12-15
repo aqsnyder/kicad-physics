@@ -7,15 +7,15 @@ a switching loop has, where a rail drops, what gets hot. This tool reads the boa
 things out from the real copper, and gives each one a number, a pass or fail, and a study record you can
 file with the design.
 
-Four checks are in this version:
+Five checks are in this version:
 
 | Check | Command | What it tells you |
 |---|---|---|
 | Reader self-test | `kicad-physics selftest` | Whether the tool sees every net on the board as one piece of copper. Run it first: every other check trusts the copper it finds. |
 | Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry. |
 | DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. Also whether the copper outlasts the fuse in a fault, and what the copper adds to a current-sense reading. |
-
 | Heat | `kicad-physics thermal` | For each case you describe (what each part gives off, the air around the board): the temperature of the copper on every layer, the hottest point, and each part's pads and junction. Metal-core boards included. |
+| Return paths | `kicad-physics returns` | Where a track's return current cannot follow it: tracks that cross a split or a gap in the plane next to them or run off its edge, and layer changes with nothing close by to take the return across. |
 
 `kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
 still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
@@ -66,7 +66,8 @@ under WSL. The self-test and the rail check need no outside solver.
 ## The sidecar file
 
 What to check is written in `<board>.physics.toml` beside the board (or `-c FILE`). The self-test
-needs no sidecar file; the loop check needs its loops and the rail check its rails.
+and the return-path screen need no sidecar file; the loop check needs its loops, the rail check its
+rails and the heat check its cases.
 
 ```toml
 freq = 10e6      # Hz the loops are solved at (default 10 MHz)
@@ -549,6 +550,76 @@ A four-layer board of 80 × 100 mm is 150 000 nodes at 0.5 mm and takes about 10
 board of 90 × 80 mm is 260 000 nodes and takes about 25 s. A grid of 0.25 mm takes five to eight
 times as long.
 
+## Return paths
+
+A signal's return current runs in the plane next to its track, right under it. Where that plane has a
+slot, a gap between two pours or an edge under the track, the return has to go round, and the loop
+that opens is what radiates, picks up noise and couples into its neighbours. A row of vias whose
+clearances have merged into a slot, a split between two grounds, a plane pulled back for an antenna:
+none of them is a DRC error, and all of them are easy to route a track across without seeing it.
+
+`kicad-physics returns BOARD` finds those places from the copper. It needs no sidecar file and solves
+nothing, so it takes seconds on any board.
+
+![A layer's page in the return-path record: the plane copper next to the layer, its tracks, and the
+stretches with no plane under them, numbered as in the table](docs/returns-figure.png)
+
+For each copper layer, the planes are the pours on the copper layer above and the one below. Every
+track is checked against them, and each stretch with no plane under it is one of these:
+
+| It | Means | Listed when |
+|---|---|---|
+| crosses a split | the track leaves one piece of plane and comes down over another, of another net or of the same one: the return has no way across on that layer | always |
+| crosses a gap | it crosses a hole in one piece of plane; the return goes round the hole, and the record gives the way round in mm | the way round is `min_way_mm` (2) or more, which leaves out the clearance of a single via or pad |
+| runs off the plane | it leaves the plane's edge and stays off | the run is `min_run_mm` (2) or more |
+| changes layer with no return path close by | a via takes it between two layers whose planes are not the same piece of copper, so the return has to change plane too. Where both planes are on one net, it does that through a via of that net; where they are not (ground on one side, a supply on the other), through a part between the two nets, which is a decoupling capacitor | the nearest such via or part is further than `via_reach_mm` (5) |
+
+The numbers in the table are the numbers on the drawings. A `[returns]` table in the sidecar file is
+optional, and so is every entry in it:
+
+```toml
+[returns]
+planes = ["GND", "+3V3"]     # the nets whose pours are return planes (default: every pour of 50 mm² or more)
+nets = ["/usb/*", "SPI_*"]   # the tracks to screen, by net name or pattern (default: all)
+ignore = ["LED_*"]           # tracks to leave out
+accept = ["ANT_EN"]          # findings on these nets are looked at and accepted: shown, not counted
+max_listed = 0               # limit: fail when more findings than this are not accepted
+min_way_mm = 2.0
+min_run_mm = 2.0
+via_reach_mm = 5.0
+plane_mm2 = 50
+```
+
+Tracks on a plane's own net are not screened. Without `max_listed` the check lists and never fails.
+With the table in the sidecar file, `kicad-physics all` runs the screen too and `status` looks for
+its record. A sensible way in: run it once, fix what matters, put what you have looked at and can
+live with under `accept` or `ignore`, and set `max_listed = 0` so that a later layout cannot add one
+unseen.
+
+### What it is, and what it isn't
+
+- It is a screen of the copper's shape. It says where a return path is broken, not what that costs:
+  for a number, name the loop in a `[[loop]]` table (in the loop check's own table above, a 20 mm
+  track goes from 14 to 38 nH when its return is moved 5 mm away).
+- Every net is treated alike. A reset line across a split matters little and a clock matters a lot:
+  use `nets` and `ignore` to say which are which.
+- A plane is poured copper on the next copper layer up or down. A track with planes on both sides
+  is covered where either has copper under it; a change from one to the other under way is not
+  reported. Copper on the track's own layer beside it does not count, and neither does a plane
+  two layers away.
+- The way round a gap is measured along the gap's edge, which is the path the return takes when the
+  hole is a simple shape and somewhat more than it needs for a hole with a waist.
+- A via counts as a layer change when tracks of its net end on it on two layers. The plane beside
+  each layer is the one found within 1 mm of the via's land. A part "between two nets" is any part
+  whose pads are on just those two nets; the record names it, so you can see that it is a capacitor.
+- `via_reach_mm`, `min_way_mm` and `min_run_mm` are judgement, not physics: the faster the edges on
+  a net, the smaller they should be.
+
+Boards with a known answer run as tests: a track across the middle of a 12 × 1 mm slot (13 mm
+round), near its end (3 mm), over a single clearance hole (counted, not listed), from one pour to
+another, off a plane's edge, and layer changes with a return via 2 and 8 mm away, beside one plane,
+and between planes of two nets with a capacitor 3 and 9 mm away.
+
 ## Study records
 
 Each check writes a folder you can keep with the design data: `<board>.physics/<check>/` beside the
@@ -575,6 +646,10 @@ tag-board.physics/
     report.html  report.md  summary.json
     heat1_Transmitting__in_a_closed_case_at_40__C.png        one drawing per case
     inputs/          the sidecar file
+  returns/
+    report.html  report.md  summary.json
+    returns_F_Cu.png                                           one drawing per layer with tracks
+    inputs/          the sidecar file, when there is one
 ```
 
 Every record says where it came from: the tool version, the board file's name and SHA-256, its git
@@ -652,8 +727,8 @@ record as it is, so that record always covers every loop, rail and case; with `-
 written there.
 
 Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap or a heat case is open,
-in error or over its limit, or for `status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
-be used.
+in error or over its limit, the return-path screen lists more than `max_listed`, or for `status` a
+record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard
 error, so the output can be piped into a file or a CI summary.

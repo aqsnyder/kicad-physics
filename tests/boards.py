@@ -279,3 +279,55 @@ def islands_side_by_side(gap=0.2):
     """Two 5 mm squares of pour of two nets, `gap` apart, with a pad on each."""
     return pcb(pour("A", "F.Cu", 100, 100, 105, 105), pad("P1", 102.5, 102.5, "A", 1, 1),
                pour("B", "F.Cu", 105 + gap, 100, 110 + gap, 105), pad("P2", 107.5 + gap, 102.5, "B", 1, 1))
+
+
+# ---- boards for the return-path screen
+
+def pcb4(*items):
+    """A four-layer board: F.Cu, In1.Cu, In2.Cu, B.Cu."""
+    return ('(kicad_pcb (version 20241229) (generator "test")\n (general (thickness 1.6))\n'
+            ' (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))\n'
+            + "\n".join(items) + "\n)\n")
+
+
+def via_between(net, x, y, top="F.Cu", bottom="B.Cu", size=0.6, drill=0.3):
+    return f' (via (at {x} {y}) (size {size}) (drill {drill}) (layers "{top}" "{bottom}") (net "{net}"))'
+
+
+def plane_with_a_hole(net, layer, hole, x0=100, y0=100, x1=140, y1=120):
+    """A pour x0..x1 by y0..y1 with a rectangular hole (hx0, hy0, hx1, hy1) in it, written as KiCad
+    writes a hole: cut into the outline along a seam."""
+    hx0, hy0, hx1, hy1 = hole
+    return poured(net, layer, [(x0, y0), (hx0, y0), (hx0, hy0), (hx0, hy1), (hx1, hy1), (hx1, hy0), (hx0, hy0),
+                               (hx0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+
+def track_over_a_hole(hole=(119.5, 104, 120.5, 116), y=110.0, branch=False):
+    """A track SIG on the top, 105 to 135 mm at height y, over a ground pour on the bottom that has a
+    hole in it. `branch` adds a second track that leaves the first over the hole."""
+    items = [plane_with_a_hole("GND", "B.Cu", hole), part("U1", 105, y, [("1", 0, 0, "SIG")]),
+             part("U2", 135, y, [("1", 0, 0, "SIG")]), track("SIG", 105, y, 135, y)]
+    if branch:
+        items += [track("SIG", 120, y, 120, y + 2), part("U3", 120, y + 2, [("1", 0, 0, "SIG")])]
+    return pcb(*items)
+
+
+def track_over_two_pours(second="PWR", gap=0.4, end=135.0):
+    """A track SIG on the top from 105 mm to `end`, over a ground pour on the bottom that stops at 120 mm.
+    `second` names the net of a pour that begins `gap` further on; None leaves the bottom bare there."""
+    items = [pour("GND", "B.Cu", 100, 100, 120, 120), part("U1", 105, 110, [("1", 0, 0, "SIG")]),
+             part("U2", end, 110, [("1", 0, 0, "SIG")]), track("SIG", 105, 110, end, 110)]
+    if second:
+        items.append(pour(second, "B.Cu", 120 + gap, 100, 140, 120))
+    return pcb(*items)
+
+
+def layer_change(inner=("GND", "GND"), stitch=None, to="B.Cu"):
+    """Four layers with a pour on each inner layer (their nets in `inner`). SIG runs on the top to a via at
+    120, 110 and on from there on the layer `to`. `stitch` is how far away a GND via stands, or None."""
+    items = [pour(inner[0], "In1.Cu", 100, 100, 140, 120), pour(inner[1], "In2.Cu", 100, 100, 140, 120),
+             part("U1", 105, 110, [("1", 0, 0, "SIG")]), track("SIG", 105, 110, 120, 110),
+             via_between("SIG", 120, 110, bottom=to), track("SIG", 120, 110, 135, 110, layer=to)]
+    if stitch is not None:
+        items.append(via_between("GND", 120, 110 + stitch))
+    return pcb4(*items)
