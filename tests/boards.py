@@ -1,4 +1,5 @@
 """Tiny hand-written boards for the tests."""
+import math
 
 
 def pcb(*items, thickness=1.0):
@@ -19,8 +20,17 @@ def track(net, x1, y1, x2, y2, w=0.3, layer="F.Cu", mask=False):
     return f' (segment (start {x1} {y1}) (end {x2} {y2}) (width {w}) {on} (net "{net}"))'
 
 
-def via(net, x, y):
-    return f' (via (at {x} {y}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "{net}"))'
+def via(net, x, y, size=0.6, drill=0.3):
+    return f' (via (at {x} {y}) (size {size}) (drill {drill}) (layers "F.Cu" "B.Cu") (net "{net}"))'
+
+
+def pad(ref, x, y, net, w, h, rot=0, shape="rect", layer="F.Cu", drill=None):
+    """A part with one pad "1" of any size: surface-mount, or through-hole when a drill is given."""
+    kind, layers = ("thru_hole", '"*.Cu"') if drill else ("smd", f'"{layer}"')
+    hole = f" (drill {drill})" if drill else ""
+    return (f' (footprint "t:{ref}" (layer "{layer}") (at {x} {y} {rot}) (property "Reference" "{ref}")'
+            f' (pad "1" {kind} {shape} (at 0 0 {rot}) (size {w} {h}){hole} (layers {layers}) (net "{net}")'
+            f' (uuid "{ref}-1")))')
 
 
 def _pts(points):
@@ -130,3 +140,66 @@ def slanted_loop(pieces=1, digits=4):
                part("J1", 110, 100, [("1", -0.5, 0, "A"), ("2", 0.5, 0, "B")]),
                track("A", 109.5, 110, 100, 110), *side, track("A", 97, 100, 109.5, 100),
                track("B", 110.5, 110, 120, 110), track("B", 120, 110, 120, 100), track("B", 120, 100, 110.5, 100))
+
+
+# ---- boards for the DC rail check. Each has the supply at P1 and the load at J1, both pad "1", on net A,
+#      and is placed off the grid on purpose.
+
+X0, Y0 = 100.13, 100.07
+
+
+def wide_track(length=20.0, w=1.0, deg=0.0, x0=X0, y0=Y0):
+    """A straight track between two pads that cross its whole width, 0.5 mm long each."""
+    th = math.radians(deg)
+    x1, y1 = round(x0 + length * math.cos(th), 4), round(y0 - length * math.sin(th), 4)
+    return pcb(pad("P1", x0, y0, "A", 0.5, w + 1, deg), pad("J1", x1, y1, "A", 0.5, w + 1, deg),
+               track("A", x0, y0, x1, y1, w))
+
+
+def pour_strip(length=20.0, w=3.37, along=None, slot=None):
+    """A strip of pour between two pads across its whole width. `along` draws a track of that width down
+    its middle as well; `slot` (mm) cuts the strip from one edge, half way along, with a slot 0.1 mm
+    wide that leaves that much copper at the other edge."""
+    x1, ya, yb = X0 + length, Y0 - w / 2, Y0 + w / 2
+    if slot is None:
+        shapes = [[(X0, ya), (x1, ya), (x1, yb), (X0, yb)]]
+    else:
+        xm = X0 + length / 2
+        shapes = [[(X0, ya), (xm, ya), (xm, yb - slot), (xm + 0.1, yb - slot), (xm + 0.1, ya), (x1, ya), (x1, yb),
+                   (X0, yb)]]
+    items = [pad("P1", X0, Y0, "A", 0.5, w + 1), pad("J1", x1, Y0, "A", 0.5, w + 1), poured("A", "F.Cu", *shapes)]
+    if along:
+        items.append(track("A", X0, Y0, x1, Y0, along))
+    return pcb(*items)
+
+
+def round_pads_in_a_plane(apart=10.0, d=1.0, half=30.0):
+    """Two round pads in a square of pour much larger than their spacing."""
+    xc = X0 + apart / 2
+    return pcb(pad("P1", X0, Y0, "A", d, d, shape="circle"), pad("J1", X0 + apart, Y0, "A", d, d, shape="circle"),
+               pour("A", "F.Cu", xc - half, Y0 - half, xc + half, Y0 + half))
+
+
+def bent_track(arm=15.0, w=3.0):
+    """A track with one right-angle corner, each arm `arm` mm along its centre line."""
+    return pcb(pad("P1", X0, Y0, "A", 0.5, w + 1), pad("J1", X0 + arm, Y0 + arm, "A", w + 1, 0.5),
+               track("A", X0, Y0, X0 + arm, Y0, w), track("A", X0 + arm, Y0, X0 + arm, Y0 + arm, w))
+
+
+def planes_joined_by_vias(holes=((0.0, 0.0),), drill=0.3, size=0.6, half=12.0, dx=0.0, dy=0.0):
+    """A square of pour on each side, fed along its four edges (P1 to P4 on top, J1 to J4 underneath), the
+    two joined only by vias at `holes`, given from the middle of the square."""
+    def ring(ref, layer):
+        return [pad(f"{ref}{i + 1}", x, y, "A", w, h, layer=layer) for i, (x, y, w, h) in enumerate(
+            [(X0 - half, Y0, 0.6, 2 * half), (X0 + half, Y0, 0.6, 2 * half),
+             (X0, Y0 - half, 2 * half, 0.6), (X0, Y0 + half, 2 * half, 0.6)])]
+    return pcb(*ring("P", "F.Cu"), *ring("J", "B.Cu"),
+               *[via("A", round(X0 + dx + x, 4), round(Y0 + dy + y, 4), size, drill) for x, y in holes],
+               pour("A", "F.Cu", X0 - half, Y0 - half, X0 + half, Y0 + half),
+               pour("A", "B.Cu", X0 - half, Y0 - half, X0 + half, Y0 + half), thickness=1.6)
+
+
+def track_with_two_loads(w=1.0):
+    """A track from P1 past U1 (10 mm along) to U2 (20 mm along)."""
+    return pcb(pad("P1", X0, Y0, "A", 0.5, w + 1), pad("U1", X0 + 10, Y0, "A", 0.5, w + 1),
+               pad("U2", X0 + 20, Y0, "A", 0.5, w + 1), track("A", X0, Y0, X0 + 20, Y0, w))

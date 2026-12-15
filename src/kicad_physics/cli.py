@@ -2,6 +2,7 @@
 
     kicad-physics selftest board.kicad_pcb     does the reader see every net as one piece of copper?
     kicad-physics loops board.kicad_pcb        loop inductance of the loops named in board.physics.toml
+    kicad-physics rails board.kicad_pcb        DC drop, heat, current density and via current of its rails
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
     kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
     kicad-physics guide                        how to run a study, for a person or an agent
@@ -11,8 +12,8 @@ Each check prints a Markdown table and writes a study record (report, plots, num
 <board>.physics/<check>/ beside the board, or under --out DIR. Where a record is already there, the check
 also says what has changed since it.
 
-Exit code 0: every check passed. 1: a check failed (a net is split, a loop is open or over its limit), or
-for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a solver
+Exit code 0: every check passed. 1: a check failed (a net is split, a loop or a rail is open or over a
+limit), or for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a solver
 couldn't be used.
 """
 import argparse
@@ -23,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import loop, selftest
+from .checks import loop, rail, selftest
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -70,8 +71,17 @@ class Run:
         self.cfg = tomllib.loads(self.cpath.read_text(encoding="utf-8")) if self.cpath else {}
         self.prov = report.provenance(self.board, self.cpath, " ".join([PROG, *argv]))
 
-    def folder(self, check):
-        return None if self.a.no_record else report.record_folder(self.bpath, check, self.a.out)
+    def folder(self, check, part=False):
+        """Where this check's record goes, or None for no record. A run narrowed to some of the loops or
+        rails (`part`) leaves the board's own record alone, so that record always covers them all; with
+        --out it is written, into that folder."""
+        if self.a.no_record:
+            return None
+        if part and not self.a.out:
+            print(f"note: {check}: only part of the list was run, so the study record is left as it is "
+                  f"(--out DIR writes this part somewhere else)", file=sys.stderr)
+            return None
+        return report.record_folder(self.bpath, check, self.a.out)
 
     def previous(self, check):
         """The record of this check that is already there (also read with --no-record), or None."""
@@ -118,12 +128,39 @@ def do_loops(run):
     print(loop.table(results))
     moved = loop.since(run.previous("loops"), results, run.prov["board"]["sha256"])
     if moved is not None:
+        if only:
+            moved["removed"] = []                     # the ones left out of this run are not gone
         print("\n" + "\n".join(loop.since_lines(moved, results)))
     note = (f"FastHenry (binary SHA-256 `{report.sha256(binary)[:16]}…`; `kicad-physics fasthenry` builds it from "
             f"{fasthenry.REPO} at commit {fasthenry.REV})")
-    folder = run.folder("loops")
+    folder = run.folder("loops", part=bool(only))
     page = loop.write_record(folder, b, run.copper, run.cpath, prepared, run.prov, note, moved) if folder else None
     return results, note, moved, page
+
+
+def do_rails(run):
+    rails = run.cfg.get("rail", [])
+    only = getattr(run.a, "rail", None)
+    if only:
+        rails = [r for r in rails if any(t.lower() in str(r.get("name", "")).lower() for t in only)]
+    if not rails:
+        raise UsageError(f"{run.cpath} lists no rails" + (" matching --rail" if only else ""))
+    if not run.board.fills:
+        print("note: the board has no filled pours saved in it; only tracks and vias are modelled", file=sys.stderr)
+    solved = [rail.run(run.board, r, run.cfg, run.copper) for r in rails]
+    results = [r for r, _ in solved]
+    print(rail.table(results))
+    for r in results:
+        for note in r.get("notes", []):
+            print(f"note: {r['name']}: {note}", file=sys.stderr)
+    moved = rail.since(run.previous("rails"), results, run.prov["board"]["sha256"])
+    if moved is not None:
+        if only:
+            moved["removed"] = []                     # the ones left out of this run are not gone
+        print("\n" + "\n".join(rail.since_lines(moved, results)))
+    folder = run.folder("rails", part=bool(only))
+    page = rail.write_record(folder, run.board, run.copper, run.cpath, solved, run.prov, moved) if folder else None
+    return results, moved, page
 
 
 def cmd_selftest(a, argv):
@@ -144,6 +181,17 @@ def cmd_loops(a, argv):
     return 0 if ok else 1
 
 
+def cmd_rails(a, argv):
+    run = Run(a, argv, need_sidecar=True)
+    results, moved, page = do_rails(run)
+    ok = all(r["status"] == "ok" for r in results)
+    summary = dict(run.prov, check="rails", solver=rail.SOLVER, status="ok" if ok else "fail", rails=results)
+    if moved is not None:
+        summary["rails_since"] = moved
+    run.done(summary, [("rails", page)])
+    return 0 if ok else 1
+
+
 def cmd_all(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -160,6 +208,16 @@ def cmd_all(a, argv):
         pages.append(("loops", page))
     else:
         print("note: no [[loop]] tables in the sidecar file, so the loop check has nothing to do", file=sys.stderr)
+    if run.cfg.get("rail"):
+        print()
+        results, moved, page = do_rails(run)
+        summary["rails"] = results
+        if moved is not None:
+            summary["rails_since"] = moved
+        ok = ok and all(r["status"] == "ok" for r in results)
+        pages.append(("rails", page))
+    else:
+        print("note: no [[rail]] tables in the sidecar file, so the rail check has nothing to do", file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -175,7 +233,7 @@ def cmd_status(a, argv):
     cfg = tomllib.loads(cpath.read_text(encoding="utf-8")) if cpath else {}
     bsha, csha = report.sha256(bpath), report.sha256(cpath) if cpath else None
     rows, ok, out = [], True, {}
-    for check in ["selftest"] + (["loops"] if cfg.get("loop") else []):
+    for check in ["selftest"] + (["loops"] if cfg.get("loop") else []) + (["rails"] if cfg.get("rail") else []):
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
             rows.append(f"| {check} | – | – | NO RECORD |")
@@ -234,6 +292,9 @@ def parser():
         p.add_argument("--fasthenry", help="path to the fasthenry binary (or set FASTHENRY, or put it on PATH)")
         p.add_argument("--jobs", type=int, default=2, help="loops solved at once (default 2)")
 
+    def rail_option(p):
+        p.add_argument("--rail", action="append", help="only rails whose name contains this text (repeatable)")
+
     def drc_option(p):
         p.add_argument("--drc", metavar="FILE", help="KiCad's DRC report of this board (kicad-cli pcb drc --format "
                                                      "json): nets it lists as unconnected are unrouted, not "
@@ -244,10 +305,15 @@ def parser():
                      "A net the reader sees in pieces is unrouted, or the reader has missed copper.", cmd_selftest))
     loop_options(check("loops", "loop inductance of the switching loops, solved with FastHenry",
                        "Loop inductance of each loop in the sidecar file's [[loop]] tables.", cmd_loops))
+    rail_option(check("rails", "DC drop, heat, current density and via current of the rails",
+                      "Solve each rail in the sidecar file's [[rail]] tables at DC: the drop at each load, the "
+                      "resistance, the heat in the copper, the current density and the current in each via.",
+                      cmd_rails))
     p = check("all", "the self-test, then every check the sidecar file defines",
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)
     loop_options(p)
+    rail_option(p)
 
     p = sub.add_parser("status", help="are the study records there, passing, and made from this board?",
                        description="Look at the study records of a board without running anything: is there one "

@@ -7,16 +7,17 @@ a switching loop has, where a rail drops, what gets hot. This tool reads the boa
 things out from the real copper, and gives each one a number, a pass or fail, and a study record you can
 file with the design.
 
-Two checks are in this version:
+Three checks are in this version:
 
 | Check | Command | What it tells you |
 |---|---|---|
 | Reader self-test | `kicad-physics selftest` | Whether the tool sees every net on the board as one piece of copper. Run it first: every other check trusts the copper it finds. |
 | Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry. |
+| DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. |
 
-`kicad-physics all` runs both, `kicad-physics status` says whether a board's study records are still
-about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person or an
-agent. DC voltage drop, current density and copper heating are being built next.
+`kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
+still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
+or an agent. Copper heating is being built next.
 
 ```
 $ kicad-physics all hw/tag-board/tag-board.kicad_pcb
@@ -26,8 +27,14 @@ Self-test of the reader: 41 nets with two or more pads, 41 read as one piece of 
 |---|---|---|---|---|
 | EPD boost: Q2, D1, VGH cap C14 | 51.6 | 8 | 238 | OVER LIMIT |
 | Module supply: U1 VDD, C5 (100n) | 3.5 | 5 | 15 | ok |
+
+| Rail | Net | I (A) | R (mΩ) | Drop (mV) | Loss (mW) | Peak (A/mm²) | Largest via (A) | Result |
+|---|---|---|---|---|---|---|---|---|
+| 3V3: regulator to the module and the sensor | `+3V3` | 0.53 | – | 10.8 | 5 | 36 | 0.27 | ok |
+| 3V3: regulator to the module, transmit burst | `+3V3` | 1.2 | 17.84 | 21.4 | 26 | 82 | 0.62 | OVER LIMIT: drop 21.4 mV, limit 15 |
 selftest: study record at hw/tag-board/tag-board.physics/selftest/report.html
 loops: study record at hw/tag-board/tag-board.physics/loops/report.html
+rails: study record at hw/tag-board/tag-board.physics/rails/report.html
 ```
 
 ![A loop's page in the study record: the copper of the loop's nets on each layer, the parts of the loop,
@@ -40,19 +47,19 @@ pip install git+https://github.com/aqsnyder/kicad-physics
 kicad-physics fasthenry       # builds the loop solver into ~/.local/bin (or the folder you name)
 ```
 
-Python 3.11 or newer, with numpy, shapely and matplotlib (pip installs them). No KiCad install is
-needed: only the board file is read. Boards saved by KiCad 9 and 10 are read.
+Python 3.11 or newer, with numpy, scipy, shapely and matplotlib (pip installs them). No KiCad install
+is needed: only the board file is read. Boards saved by KiCad 9 and 10 are read.
 
 The loop check needs FastHenry, which isn't on PyPI or in the distro repositories and which this
 project does not ship (see [Licence](#licence)). `kicad-physics fasthenry` clones it at a pinned commit
 and builds it on your machine (needs git, make and a C compiler; about 20 seconds). The tool looks for
 `fasthenry` in `--fasthenry`, then `$FASTHENRY`, then `PATH`, then `~/.local/bin`. On Windows, run it
-under WSL. The self-test needs no solver.
+under WSL. The self-test and the rail check need no outside solver.
 
 ## The sidecar file
 
 What to check is written in `<board>.physics.toml` beside the board (or `-c FILE`). The self-test
-needs no sidecar file; the loop check needs its loops.
+needs no sidecar file; the loop check needs its loops and the rail check its rails.
 
 ```toml
 freq = 10e6      # Hz the loops are solved at (default 10 MHz)
@@ -64,6 +71,13 @@ name = "EPD boost: Q2, D1, VGH cap C14"
 port = "Q2:3-2"                             # the loop is opened here: L is what this part sees
 path = ["R2:1-2", "C14:2-1", "D1:1-2"]     # the other parts, shorted pad to pad
 max_nH = 8                                  # optional limit
+
+[[rail]]
+name = "3V3: regulator to the module, transmit burst"
+from = ["U2:5"]                             # the pads where the current enters the copper
+to = ["U1:8"]                               # the pads where it leaves
+current_A = 1.2
+max_drop_mV = 15                            # optional limit
 
 [selftest]
 unrouted = ["/spare/GPIO7"]                 # optional: nets you know are not routed yet
@@ -183,6 +197,118 @@ Mesh size, on the last case: 21.1 nH at 1 mm, 20.7 at 0.5, 20.2 at 0.25. Solve t
 the grid (0.1 s, 0.1 s and 11 s here; the whole pour has twice the filaments and takes 4 s at 0.5 mm
 and over two minutes at 0.25), so 0.5 mm is the default.
 
+## DC rails
+
+A rail that is fine on the schematic can lose its margin in the copper: a long thin track to a module
+that pulls an amp in bursts, a sense resistor fed through two small vias, a neck in a pour between two
+connectors. Name the rail and the current it carries. The check solves the net's copper as it is
+drawn, layer by layer and through the vias, and reports the voltage lost on the way, the heat, the
+highest current density and the current in every via. Give a rail a limit and the check fails when
+layout makes it worse.
+
+![A rail's page in the study record: the current density in the rail's copper on each layer, the
+voltage drop from the supply, the pads the current enters and leaves by, the vias that carry it, and
+where the rail is on the board](docs/rail-figure.png)
+
+A rail is the copper of one net between the pads where current enters it (`from`) and the pads where
+it leaves. There are two ways to say where it leaves:
+
+```toml
+[[rail]]
+name = "3V3: regulator to the module, transmit burst"
+from = ["U2:5"]
+to = ["U1:8"]                # one current; where `to` has several pads the copper decides the split
+current_A = 1.2
+max_drop_mV = 15
+
+[[rail]]
+name = "3V3: regulator to the module and the sensor"
+from = ["U2:5"]
+loads = { "U1:8" = 0.45, "U3:1" = 0.08 }    # each load draws its own current and gets its own drop
+max_drop_mV = 15
+max_via_A = 0.5
+
+[rails]                      # optional: defaults for every rail; each can also be set in a rail
+mesh = 0.25                  # mm grid the copper is cut into (default 0.25)
+temp_C = 25                  # copper temperature (default 25)
+plating_um = 20              # wall of a plated hole (default 20)
+```
+
+A terminal is `REF:PAD`, or `REF:PAD,PAD,...` for several pads of one part (`U1:17,18,19`). Where a
+part has several pads with the same name, all of them are taken. The limits are `max_drop_mV`,
+`max_mOhm` (for a rail with one current), `max_A_mm2` and `max_via_A`.
+
+All the pads of a rail must be on one net. A current that passes through a fuse, a sense resistor or
+a switch crosses two nets: write a rail for each side, and add the part's own drop yourself.
+
+### What the numbers mean
+
+| Column | |
+|---|---|
+| Drop | The voltage between the `from` pads and the pads the current leaves by, lost in the copper alone. With `loads`, the largest of them; the record lists each load's. |
+| R | Drop over current, for a rail with one current. |
+| Loss | The heat made in the rail's copper at that current. |
+| Peak | The highest current density, averaged over squares of 0.5 mm. At the corner of a pad or the inside of a bend the density at a point climbs without end as the grid gets finer, so a point value says nothing; the average holds still. |
+| Largest via | The most current any one via or plated hole carries. The record lists the five largest, and the figure marks them. |
+
+The record also shows how the current divides between the pads of a terminal that has several, which
+tells you whether all the pins of a connector or a power IC are doing their share.
+
+Current density is not temperature: how warm the copper gets depends on how the heat leaves it. Use
+the peak to find where the copper is worked hardest and to compare layouts of the same rail.
+
+### What is modelled, and what isn't
+
+- **The net's copper on every layer**: tracks, arcs, filled pours, pads and copper graphics, joined
+  into one sheet per layer. Every square of copper counts once: a track drawn inside a pour adds
+  nothing to it.
+- **The grid**: the sheet is cut into square cells of `mesh`. Cells on an edge are cut to the exact
+  copper, so a slanted track carries what a straight one does, a track or a neck narrower than the
+  grid carries what its copper can, and a slot of any width stays open.
+- **Vias and plated holes**: hollow barrels with a wall of `plating_um`, between the layers they join.
+  Current enters a barrel at the wall of its hole. For a hole smaller than a cell, the copper around
+  it is corrected for the crowding of current into the hole (the well model of reservoir simulation,
+  Peaceman 1978), so the result does not depend on where the hole falls in the grid.
+- **Terminals**: the pads of `from`, `to` and each load are each held at one voltage, as a pin or a
+  solder joint holds them. Every other pad is plain copper.
+- **Copper**: 58 MS/m at 20 °C, 0.393 % more resistance per kelvin, taken at `temp_C` everywhere.
+  Layer thickness comes from the board's stackup (35 µm where none is saved).
+- **Not modelled**: the parts, connectors, wires and solder; copper on other nets; the copper's own
+  heating; anything that changes with frequency. This is the DC answer.
+
+Detail finer than the grid is carried, but the crowding of current around it is resolved only as
+finely as the grid: the end of a slot is located to within one cell, and a short bridge much narrower
+than a cell reads low. So every rail is solved a second time on a grid twice as coarse, and the record
+says how far the drop moved. When it moves by more than 5 %, the result carries a note that says which
+`mesh` to set for that rail. `mesh_check = false` turns the second solve off.
+
+### Checked against
+
+All at 20 °C on 35 µm copper, 1 A:
+
+| Case | Textbook | Solved |
+|---|---|---|
+| 20 mm of 1 mm track at 0, 15, 30, 45 and 90 degrees, 0.5 and 0.25 mm grid | 9.61 mΩ | 9.58 to 9.61 mΩ |
+| 20 mm of 0.2 mm track at 30 degrees on a 0.5 mm grid | 48.0 mΩ | 47.7 mΩ |
+| A strip of pour 0.6, 3.37 and 6.31 mm wide, off the grid | 16.01, 2.850, 1.522 mΩ | 15.99, 2.850, 1.522 mΩ |
+| The 3.37 mm strip with a 1 mm track drawn along it | 2.850 mΩ | 2.850 mΩ |
+| Two round 1 mm pads 10 mm apart in a 60 mm square of pour | 0.469 mΩ in an endless sheet | 0.479 mΩ |
+| A 3 mm track with one right-angle corner (0.56 of a square) | 4.63 mΩ | 4.61, 4.63 mΩ on a 0.5, 0.25 mm grid |
+| The 3.37 mm strip cut by a 0.1 mm slot that leaves 0.4 mm of copper | 4.02 mΩ | 4.03, 3.76, 4.02 mΩ on a 0.5, 0.25, 0.125 mm grid |
+| One 0.3 mm via between two 24 mm squares of pour fed at their edges | 2.07 mΩ (barrel 1.37, spreading 0.35 a side) | 2.07, 2.06, 2.07 mΩ on a 0.5, 0.25, 0.125 mm grid |
+| The same with a 0.2 mm and a 0.5 mm hole | 2.75, 1.46 mΩ | 2.75, 1.47 mΩ |
+
+These run as tests. The slot case shows the limit described above: on the 0.25 mm grid the slot ends
+inside a cell and the result is 6 % low.
+
+On seven rails of three real boards the result was also compared with the DC solver of the
+[KiCad_Thermal_Sim](https://github.com/poealex/KiCad_Thermal_Sim) plugin, which works from a raster of
+the copper and was run at 0.1 mm. The two agree within 1 to 10 %, the plugin the higher on six of the
+seven. No result has been compared with a measurement yet.
+
+A rail takes a second or two. The two 24 mm squares above are 20 000 cells and solve in 0.3 s at
+0.25 mm; at 0.125 mm they are 78 000 cells and take 1.5 s.
+
 ## Study records
 
 Each check writes a folder you can keep with the design data: `<board>.physics/<check>/` beside the
@@ -200,6 +326,10 @@ tag-board.physics/
     report.html  report.md  summary.json
     loop1_EPD_boost__Q2__D1__VGH_cap_C14.png      one drawing per loop
     inputs/          the sidecar file and the FastHenry input of each loop
+  rails/
+    report.html  report.md  summary.json
+    rail1_3V3__regulator_to_the_module_and_the_sensor.png      one drawing per rail
+    inputs/          the sidecar file
 ```
 
 Every record says where it came from: the tool version, the board file's name and SHA-256, its git
@@ -245,7 +375,8 @@ Since the record of 2026-03-02 14:10 UTC (the board file has changed since):
 - EPD boost: Q2, D1, VGH cap C14: 7.4 nH, was 51.6 (-86 %); now ok, was over the limit
 ```
 
-The same comparison goes into `summary.json` (`loops_since`, `selftest.since`) and the reports.
+The same comparison goes into `summary.json` (`loops_since`, `rails_since`, `selftest.since`) and the
+reports. A rail counts as moved when its drop changes by 1 % or its result changes.
 
 ### For agents
 
@@ -265,12 +396,17 @@ only when a key changes meaning or goes away.
 | `--drc FILE` | `selftest`, `all`: KiCad's DRC report, to tell unrouted nets from reader gaps |
 | `--out DIR`, `--json FILE`, `-c FILE` | `status` takes these three too |
 | `--loop TEXT` | `loops`, `all`: only loops whose name contains TEXT (repeatable) |
+| `--rail TEXT` | `rails`, `all`: only rails whose name contains TEXT (repeatable) |
 | `--keep DIR` | `loops`, `all`: keep each loop's FastHenry input in DIR |
 | `--fasthenry PATH` | `loops`, `all`: the solver binary |
 | `--jobs N` | `loops`, `all`: loops solved at once (default 2) |
 
-Exit code 0: every check passed. 1: a net is split, a loop is open or over its limit, or for `status`
-a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't be used.
+A run narrowed with `--loop` or `--rail` prints its result and leaves the board's study record as it
+is, so that record always covers every loop and rail; with `--out DIR` the part is written there.
+
+Exit code 0: every check passed. 1: a net is split, a loop or a rail is open or over its limit, or for
+`status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
+be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard
 error, so the output can be piped into a file or a CI summary.

@@ -12,7 +12,8 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
    that isn't there.
 3. **Try the change against the record.** `kicad-physics all BOARD.kicad_pcb --no-record` runs every
    check and, under each table, says what moved since the record in `BOARD.physics/`, without
-   touching that record. Repeat steps 2 and 3 until the layout is where you want it.
+   touching that record. Repeat steps 2 and 3 until the layout is where you want it. `--loop TEXT`
+   or `--rail TEXT` narrows a run to the loops or rails whose name contains TEXT.
 4. **Record it.** `kicad-physics all BOARD.kicad_pcb` writes the records. Commit them in the same
    commit as the board file, so the record's board checksum matches the board beside it.
 
@@ -29,6 +30,10 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
   closes the loop. `neck(s) ... bridged with a single bar` and `connection(s) to a pour ... modelled as
   a single bar` mean the number rests on an approximation there. Set a smaller `mesh` for that loop
   and run it again; if the inductance moves by more than a few percent, keep the smaller mesh.
+- **Read the notes on each rail.** Every rail is solved twice, on its grid and on one twice as
+  coarse, and `mesh_check.moved_pct` says how far the drop moved. A note `the drop moves N % between
+  ...` means the copper has detail the grid does not settle (a neck, the end of a slot, a short narrow
+  bridge): set the `mesh` it names for that rail and run again.
 - **`open` is a finding, not an error.** The message names the hop with no copper. Either the path is
   written wrong (check each step's pads and nets) or the board does not join those pads.
 
@@ -49,6 +54,31 @@ port's first pad. Each step must end on the net the next one starts on.
 To set a limit on an existing layout, measure first (no `max_nH`), then set `max_nH` a little above
 the measured value, so a later change that makes the loop worse fails the check.
 
+## Naming a rail
+
+A rail goes in `BOARD.physics.toml` as a `[[rail]]` table. It is the copper of one net, between the
+pads where current enters it and the pads where it leaves:
+
+```toml
+[[rail]]
+name = "3V3: regulator to the module and the sensor"
+from = ["U2:5"]                              # the regulator's output pin
+loads = { "U1:8" = 0.45, "U3:1" = 0.08 }     # amps each load draws
+max_drop_mV = 15
+```
+
+Use `to = [...]` with `current_A` instead of `loads` when one current flows from one place to
+another (a connector to a sense resistor). A terminal is `REF:PAD` or `REF:PAD,PAD,...`. Take the
+currents from the datasheets or the power budget, at the worst case you care about; the drop scales
+with the current, so a rail solved at 1 A reads as milliohms.
+
+Every pad of a rail must be on the same net. Where the current passes through a fuse, a sense
+resistor or a switch, write one rail for each net and add the part's own drop. For a return path,
+write a rail on the ground net: `from` the pad the current returns by, `to` the pad it came from.
+
+Limits: `max_drop_mV`, `max_mOhm` (one current only), `max_A_mm2`, `max_via_A`. As with loops, measure
+first, then set the limit a little above what a good layout gives.
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -62,18 +92,28 @@ key changes meaning or goes away.
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
 | `selftest.notes[]` | what the reader did not read |
 | `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `max_nH`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
-| `loops_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop `change` (`same`, `moved`, `new`) with `was_L_nH` and `was_status` |
+| `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
+| `loops_since`, `rails_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop or rail `change` (`same`, `moved`, `new`) with `was_L_nH` or `was_drop_mV`, and `was_status` |
 
-`report.md` is the same record as text, and each loop has a PNG that shows the copper the model used:
-look at it when a number surprises you.
+`report.md` is the same record as text. Each loop has a PNG that shows the copper the model used, and
+each rail one that maps the current density and the voltage drop over its copper: look at it when a
+number surprises you. `peak_at` and `vias[]` give board coordinates in mm, so you can go to the place
+in the layout.
 
 ## What the numbers leave out
 
 Loop inductance is the copper's share: every part is a short between its pad centres, so package and
 capacitor inductance come on top. There is no dielectric, so no capacitance and no resonance. Copper
 on nets outside the loop is not there, and neither are eddy currents in pours beyond the meshed box.
-Vias are solid bars. No result here has been checked on a bench for your board: compare layouts of the
-same loop with it, and treat the absolute value as an estimate.
+Vias are solid bars.
+
+A rail's drop is the copper's share as well: connectors, wires, solder and the parts in the path come
+on top. It is the DC answer at one copper temperature (`temp_C`, 25 °C unless set; copper gains 0.39 %
+per kelvin), with no heating of the copper by its own current. Current density is not temperature.
+Pads named in a rail are each held at one voltage; every other pad is plain copper.
+
+No result here has been checked on a bench for your board: compare layouts of the same loop or rail
+with it, and treat the absolute value as an estimate.
 
 ## What to commit
 
@@ -84,5 +124,5 @@ same loop with it, and treat the absolute value as an estimate.
 
 ## Exit codes
 
-0: every check passed. 1: a net is split, a loop is open or over its limit, or (`status`) a record is
-missing, failing or out of date. 2: the board, the sidecar file or the solver couldn't be used.
+0: every check passed. 1: a net is split, a loop or a rail is open or over its limit, or (`status`) a
+record is missing, failing or out of date. 2: the board, the sidecar file or the solver couldn't be used.

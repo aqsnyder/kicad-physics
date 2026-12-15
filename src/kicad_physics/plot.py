@@ -17,6 +17,9 @@ OTHER_NETS = "#9c9c9c"
 INK, INK2, AXIS, SURFACE = "#191919", "#666666", "#c2c2c2", "#ffffff"
 GOOD, CRITICAL = "#0aac23", "#dc3c3d"
 POUR_ALPHA = 0.32
+IDLE = "#e4e4e4"        # copper of the net that the map has no value for
+DENSITY = ["#eef4fd", "#c7dcf8", "#8fbaf0", "#4f95e6", "#257de0", "#1a5cab", "#103b70"]     # one hue, light to dark
+DROP = ["#fff3ea", "#fdd9bf", "#f9b68a", "#f6935a", "#f47230", "#bb5216", "#77320b"]
 
 
 def _styled(draw):
@@ -58,14 +61,14 @@ def _solid(lc):
     return clean(shapely.unary_union(shapes)) if shapes else Point().buffer(0)
 
 
-def _panels(n, aspect, head=1.0, foot=0.85):
-    """A figure with n equal panels, each `aspect` (height over width) in shape: up to four across, and in
-    rows of even length beyond that. Returns (figure, [axes], inches from the top edge -> figure fraction,
-    the left margin as a figure fraction, the number of columns)."""
+def _panels(n, aspect, head=1.0, foot=0.85, ncol=None):
+    """A figure with n equal panels, each `aspect` (height over width) in shape: `ncol` across, or up to
+    four across and in rows of even length beyond that. Returns (figure, [axes], inches from the top edge
+    -> figure fraction, the left margin as a figure fraction, the number of columns)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    nrow = math.ceil(n / 4)
-    ncol = math.ceil(n / nrow)
+    nrow = math.ceil(n / ncol) if ncol else math.ceil(n / 4)
+    ncol = ncol or math.ceil(n / nrow)
     left, right, gap_w, gap_h, title = 0.75, 0.3, 0.7, 0.8, 0.3
     aw = min(3.9, (14.2 - left - right - (ncol - 1) * gap_w) / ncol)
     ah = min(7.5, max(1.8, aw * aspect))
@@ -244,5 +247,210 @@ def board_copper(board, copper, path, split=()):
         keys.append(Patch(facecolor=CRITICAL, label="✗ a net the reader sees in more than one piece"))
     fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0), ncol=len(keys), frameon=False,
                fontsize=8.5, labelcolor=INK2)
+    fig.savefig(path, facecolor=SURFACE)
+    return path
+
+
+def _nice(v):
+    """The next round number at or above v, for the top of a colour scale."""
+    if v <= 0:
+        return 1.0
+    e = 10 ** math.floor(math.log10(v))
+    return next(m * e for m in (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10) if m * e >= v * 0.999)
+
+
+@_styled
+def rail(board, copper, sv, result, path):
+    """Draw one solved rail: the current density in its copper (top row) and the voltage drop from the
+    supply (bottom row), a column per layer that carries the current, and save it as a PNG."""
+    import numpy as np
+    from matplotlib import patheffects
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Circle, Patch, PathPatch, Rectangle
+
+    from .checks.rail import flat
+    from .geometry import pad_skel
+
+    n, s, net, mesh = sv.network, sv.solution, sv.net, sv.network.mesh
+    count = len(n.keys)
+    xy = np.array([(k[2], k[3]) for k in n.keys], dtype=float).reshape(-1, 2)
+    on = np.array([k[1] for k in n.keys], dtype=object)
+    a, b, along_x, amps, area, length = flat(n, s)
+
+    # ---- the current density at each node: what its bars carry over the copper they stand for
+    j = np.zeros((count, 2))
+    for k, sel in enumerate((along_x, ~along_x)):
+        flow = sum(np.bincount(e[sel], amps[sel] * length[sel], count) for e in (a, b))
+        cu = sum(np.bincount(e[sel], area[sel] * length[sel], count) for e in (a, b))
+        j[:, k] = np.divide(flow, cu, out=np.zeros(count), where=cu > 0)
+    dens = np.hypot(j[:, 0], j[:, 1])
+    drop = s.drop * 1e3
+    live = np.isfinite(drop)
+    top_j = _nice(result.get("peak_A_mm2") or float(dens[live].max() if live.any() else 1.0))
+    top_v = _nice(float(np.nanmax(drop)) if live.any() else 1.0)
+
+    # ---- which layers to show, and which part of the board
+    loss = {layer: 0.0 for layer in board.copper}
+    for i, w in zip(a, (amps ** 2) * length / np.where(area > 0, area, 1)):
+        loss[on[i]] += w
+    ends = sv.sources + [p for _, ps, _ in sv.loads for p in ps]
+    held = {layer for p in ends for layer in p.layers if not p.drill}
+    layers = [layer for layer in board.copper if layer in held or loss[layer] > 0.005 * sum(loss.values())]
+    layers = sorted(sorted(layers, key=lambda q: -loss[q])[:4], key=board.copper.index) or board.copper[:1]
+    busy = live & (dens > 0.1 * top_j) & np.isin(on, layers)      # the view: where the copper is worked hardest,
+    main = [v for v in sv.vias if v[0] >= 0.1 * s.current]         # the terminals, and the vias that matter
+    whole = [pad_skel(p)[0].buffer(max(pad_skel(p)[1], 1e-6)).bounds for p in ends]      # each terminal pad, whole
+    xs = [q[k] for q in whole for k in (0, 2)] + xy[busy, 0].tolist() + [v[1] for v in main]
+    ys = [q[k] for q in whole for k in (1, 3)] + xy[busy, 1].tolist() + [v[2] for v in main]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    pad = max(1.5, 0.1 * max(x1 - x0, y1 - y0))
+    x0, x1, y0, y1 = max(x0 - pad, sv.box[0]), min(x1 + pad, sv.box[2]), max(y0 - pad, sv.box[1]), min(y1 + pad, sv.box[3])
+    view = shapely.box(x0, y0, x1, y1)
+
+    ncol = len(layers) + 1
+    fig, axes, down, left, _ = _panels(2 * ncol, (y1 - y0) / (x1 - x0), head=1.0, foot=0.8, ncol=ncol)
+    halo = [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]
+    maps = (("Current density", dens, LinearSegmentedColormap.from_list("density", DENSITY), top_j, "A/mm²"),
+            ("Drop from the supply", drop, LinearSegmentedColormap.from_list("drop", DROP), top_v, "mV"))
+    c0, r0 = math.floor(x0 / mesh), math.floor(y0 / mesh)
+    nc, nr = math.ceil(x1 / mesh) - c0 + 1, math.ceil(y1 / mesh) - r0 + 1
+    shown = [v for v in sv.vias if v[0] >= 0.02 * s.current and view.contains(Point(v[1], v[2]))]
+
+    for row, (title, value, cmap, top, unit) in enumerate(maps):
+        for col, layer in enumerate(layers):
+            ax = axes[row * ncol + col]
+            lc = copper.layer(net, layer)
+            sheet = clean(shapely.unary_union([lc.union(), _solid(lc)])).intersection(view)
+            _draw(ax, sheet, facecolor=IDLE)
+            sel = np.nonzero(live & (on == layer) & (xy[:, 0] >= x0) & (xy[:, 0] <= x1) & (xy[:, 1] >= y0)
+                             & (xy[:, 1] <= y1))[0]
+            grid = np.full((nr, nc), np.nan)
+            if len(sel) and not sheet.is_empty:
+                rr = np.clip(np.round(xy[sel, 1] / mesh).astype(int) - r0, 0, nr - 1)
+                cc = np.clip(np.round(xy[sel, 0] / mesh).astype(int) - c0, 0, nc - 1)
+                np.fmax.at(grid, (rr, cc), value[sel])
+                im = ax.imshow(grid, cmap=cmap, norm=Normalize(0, top), interpolation="nearest", origin="upper",
+                               zorder=2,             # over the idle copper, which is a patch
+                               extent=((c0 - 0.5) * mesh, (c0 + nc - 0.5) * mesh, (r0 + nr - 0.5) * mesh, (r0 - 0.5) * mesh))
+                clip = _path(sheet)
+                if clip is not None:
+                    im.set_clip_path(PathPatch(clip, transform=ax.transData))
+            ends_here = [(kind, [p for p in pads if layer in p.layers])
+                         for kind, pads in [("in", sv.sources)] + [("out", ps) for _, ps, _ in sv.loads]]
+            for _, here in ends_here:
+                for p in here:
+                    sk, r = pad_skel(p)
+                    g = sk.buffer(r, quad_segs=8) if r > 0 else sk
+                    ax.add_patch(PathPatch(_path(g), facecolor="none", edgecolor=INK, linewidth=0.9, zorder=5))
+            if row == 0:
+                # Labels go where they cover neither a mark nor each other: each is tried above, below, right
+                # and left of what it names, and a via's figure is left out when none of the four is free.
+                per_pt = (x1 - x0) / (ax.get_position().width * fig.get_figwidth() * 72)     # mm per point
+                gap = 3 * per_pt
+                marks = [(vx, vy, max(hole, 0.24), max(hole, 0.24)) for _, vx, vy, hole in shown]
+                if sv.peak and sv.peak[1] == layer:
+                    marks.append((sv.peak[2], sv.peak[3], 10 * per_pt, 10 * per_pt))
+                boxes = {kind_i: [pad_skel(p)[0].buffer(max(pad_skel(p)[1], 1e-6)).bounds for p in here]
+                         for kind_i, (_, here) in enumerate(ends_here)}
+                marks += [((q[0] + q[2]) / 2, (q[1] + q[3]) / 2, q[2] - q[0], q[3] - q[1])
+                          for qs in boxes.values() for q in qs]
+                taken = []
+
+                def place(text, size, bx0, by0, bx1, by1, own=None, must=False):
+                    w, h = 0.6 * size * len(text) * per_pt, 1.25 * size * per_pt
+                    cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+                    mid = min(max(cx, x0 + w / 2), max(x0 + w / 2, x1 - w / 2))      # slid in from the frame
+                    spots = [(mid, by0 - gap - h / 2), (mid, by1 + gap + h / 2), (bx1 + gap + w / 2, cy),
+                             (bx0 - gap - w / 2, cy)]
+                    inside = [(x, y) for x, y in spots
+                              if x - w / 2 >= x0 and x + w / 2 <= x1 and y - h / 2 >= y0 and y + h / 2 <= y1]
+                    free = [(x, y) for x, y in inside
+                            if all(abs(x - qx) >= (w + qw) / 2 or abs(y - qy) >= (h + qh) / 2
+                                   for qx, qy, qw, qh in taken + [m for m in marks if m is not own])]
+                    if not free and not must:
+                        return
+                    x, y = (free or inside or spots)[0]
+                    ax.text(x, y, text, fontsize=size, color=INK, ha="center", va="center", path_effects=halo,
+                            zorder=7, clip_on=True)
+                    taken.append((x, y, w, h))
+
+                for kind_i, (kind, here) in enumerate(ends_here):
+                    if here:
+                        refs = sorted({p.ref for p in here})
+                        name = f"{here[0].ref}:{here[0].name}" if len(here) == 1 else f"{', '.join(refs)} ({len(here)} pads)"
+                        qs = boxes[kind_i]
+                        place(f"{kind} {name}", 8, min(q[0] for q in qs), min(q[1] for q in qs),
+                              max(q[2] for q in qs), max(q[3] for q in qs), must=True)
+                for rank, mark in enumerate(marks[:len(shown)]):
+                    vx, vy, d, _ = mark
+                    ax.add_patch(Circle((vx, vy), d / 2, facecolor=SURFACE, edgecolor=INK, linewidth=0.7, zorder=6))
+                    if rank < 3:
+                        place(f"{shown[rank][0]:.2f} A", 7.5, vx - d / 2, vy - d / 2, vx + d / 2, vy + d / 2, own=mark)
+                if sv.peak and sv.peak[1] == layer:
+                    ax.plot([sv.peak[2]], [sv.peak[3]], marker="+", markersize=9, markeredgewidth=1.4, color=INK,
+                            zorder=8)
+            ax.set_xlim(x0, x1)
+            ax.set_ylim(y1, y0)                       # y runs down, as in KiCad
+            t = board.t.get(layer)
+            _frame(ax, f"{title}, {layer}" + (f"  ({t * 1000:.0f} µm copper)" if t and row == 0 else ""),
+                   ylabel=col == 0)
+
+    # ---- the last column: where the rail is on the board, and the two scales
+    ax = axes[ncol - 1]
+    outline = [pts for pts in board.edge if len(pts) >= 2]
+    if outline:
+        for pts in outline:
+            ax.plot([p[0] for p in pts], [p[1] for p in pts], color=INK2, linewidth=0.9)
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, facecolor=INK, edgecolor=INK, linewidth=1.0, alpha=0.85))
+        ex = [p[0] for pts in outline for p in pts] + [x0, x1]
+        ey = [p[1] for pts in outline for p in pts] + [y0, y1]
+        m = 0.04 * max(max(ex) - min(ex), max(ey) - min(ey))
+        ax.set_xlim(min(ex) - m, max(ex) + m)
+        ax.set_ylim(max(ey) + m, min(ey) - m)
+        _frame(ax, "Where this is on the board")
+    else:
+        ax.axis("off")
+    ax = axes[2 * ncol - 1]
+    ax.axis("off")
+    box = ax.get_position()
+    for k, (title, _, cmap, top, unit) in enumerate(maps):
+        cax = fig.add_axes([box.x0, box.y1 - (0.22 + 0.36 * k) * box.height, box.width * 0.9, 0.05 * box.height])
+        bar = fig.colorbar(ScalarMappable(Normalize(0, top), cmap), cax=cax, orientation="horizontal")
+        bar.outline.set_edgecolor(AXIS)
+        bar.outline.set_linewidth(0.6)
+        cax.tick_params(colors=INK2, labelsize=8, length=3, width=0.6)
+        cax.set_title(f"{title}, {unit}", fontsize=9, color=INK, loc="left", pad=4)
+
+    # ---- title, result and legend
+    fig.text(left, down(0.32), result["name"], fontsize=13, color=INK, weight="bold", va="center")
+    parts = [f"{result['current_A']:g} A"]
+    if "R_mOhm" in result:
+        parts.append(f"R = {result['R_mOhm']:.2f} mΩ")
+    parts += [f"drop {result['drop_mV']:.1f} mV", f"heat {result['loss_mW']:.0f} mW"]
+    if "peak_A_mm2" in result:
+        parts.append(f"peak {result['peak_A_mm2']:.0f} A/mm²")
+    if result.get("via_max_A", 0) >= 0.01 * result["current_A"]:
+        parts.append(f"largest via {result['via_max_A']:.2f} A")
+    limited = any(k in result for k in ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A"))
+    sub = fig.text(left, down(0.64), "     ".join(parts) + ("" if limited else "     no limit set"), fontsize=10.5,
+                   color=INK, va="center")
+    if limited:
+        ok = result["status"] == "ok"
+        fig.canvas.draw()
+        right = sub.get_window_extent().x1 / fig.bbox.width
+        fig.text(right + 0.012, down(0.64), "✓ within limits" if ok else "✗ over limit", fontsize=10, weight="bold",
+                 color=SURFACE, va="center", bbox=dict(boxstyle="round,pad=0.3", facecolor=GOOD if ok else CRITICAL,
+                                                       edgecolor="none"))
+    keys = [Patch(facecolor="none", edgecolor=INK, linewidth=0.9, label="pad where the current goes in or out"),
+            Line2D([], [], linestyle="none", marker="+", markersize=8, markeredgewidth=1.4, color=INK,
+                   label="highest current density")]
+    if shown:
+        keys.append(Line2D([], [], linestyle="none", marker="o", markersize=6, markerfacecolor=SURFACE,
+                           markeredgecolor=INK, markeredgewidth=0.7,
+                           label="via or plated hole with 2 % of the current or more (the three largest say how much)"))
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0), ncol=2, frameon=False,
+               fontsize=8.5, labelcolor=INK2, handlelength=1.6, columnspacing=1.6)
     fig.savefig(path, facecolor=SURFACE)
     return path
