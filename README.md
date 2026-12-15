@@ -875,9 +875,14 @@ run the check again after nets are added or renamed.
 
 ### What it is, and what it isn't
 
-- The spacings are IPC-2221B's table 6-1, printed in every record. They were keyed into
-  `checks/clearance.py` from published copies of the table: hold them against your copy of the
-  standard before a product depends on them.
+- The spacings are IPC-2221B's table 6-1, printed in every record. Every cell of
+  `checks/clearance.py`'s table, and the row per volt above 500 V, matches the copy of table 6-1 in
+  [Altair's Pollex documentation](https://help.altair.com/pollex/topics/pollex/verification/dfe_ipc_material_r.htm),
+  including its worked example (B1 at 600 V: 0.50 mm).
+- Revision C of IPC-2221 (2023) changed the columns: solder mask is named in B4, B5 and A8 are new,
+  B3 covers vacuum, and [Altium reports](https://resources.altium.com/p/using-an-ipc-2221-calculator-for-high-voltage-design)
+  that the step above 500 V changed too. This check follows revision B. Use it where your drawings
+  call up 2221B; under 2221C, hold the record against that table.
 - It is not a safety standard's creepage and clearance. Mains, and anything a person can touch that
   must stay safe after a fault, need IEC 62368-1 or the standard of the product, with its pollution
   degrees and material groups. This check is for function: that 60 V and 3.3 V do not arc or track

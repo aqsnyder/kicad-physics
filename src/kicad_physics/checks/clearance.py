@@ -7,8 +7,9 @@ gap between every net that has a voltage and all the copper near it, layer by la
 against the spacing IPC-2221B asks for that voltage. It also writes the same demands as KiCad custom
 rules, so that KiCad's DRC enforces them while the board is being routed.
 
-The spacings are IPC-2221B's table 6-1, for product in general. They are not a safety standard's creepage
-and clearance: mains and anything a person can touch need IEC 62368-1 or the standard of the product.
+The spacings are IPC-2221B's table 6-1 (revision B, 2012; revision C of 2023 changed the columns), for
+product in general. They are not a safety standard's creepage and clearance: mains and anything a person
+can touch need IEC 62368-1 or the standard of the product.
 """
 import fnmatch
 import json
