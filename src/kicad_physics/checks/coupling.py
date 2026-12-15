@@ -69,7 +69,8 @@ def prepare(b, cp, cfg, copper=None):
     Returns (result so far, Model or None)."""
     tables = cfg.get("loop", [])
     res = {"name": cp.get("name") or f"{cp.get('from')} into {cp.get('to')}", "from": cp.get("from"),
-           "to": cp.get("to"), "max_nH": cp.get("max_nH"), "max_mV": cp.get("max_mV")}
+           "to": cp.get("to"), "max_nH": cp.get("max_nH"), "max_mV": cp.get("max_mV"),
+           "widen": bool(cp.get("margin_check", cfg.get("margin_check", True)))}
     try:
         first, second, sw = inputs(cp, tables)
     except ValueError as e:
@@ -123,13 +124,57 @@ def coupled(res, z):
     return res
 
 
-def solve(res, m, binary=None, keep=None):
-    """Solve a prepared coupling and finish its result."""
+WIDEN_PCT = 10          # a coupling whose M moves by more than this when the boxes are widened is solved wider
+
+
+def _mutual(z, freq):
+    return abs(((z[0, 1] + z[1, 0]) / 2).imag) / (2 * math.pi * freq) * 1e9
+
+
+def solve(res, m, binary=None, keep=None, widen=None):
+    """Solve a prepared coupling and finish its result.
+
+    With `widen`, the two loops are solved again with both boxes further out (`margin_check`), as a
+    loop is (see loop.solve): the mutual inductance of loops some way apart comes from the whole of
+    each loop's current, the return spread in the pours included, and moves with the boxes more than
+    either loop's own inductance does. Where M moves by more than WIDEN_PCT, the wider boxes are used
+    and checked in turn, up to loop.WIDENINGS times."""
     from ..solvers import fasthenry
+    asked = res.pop("widen", True)       # the sidecar's margin_check
+    widen = asked if widen is None else widen
     if m is None:
         return res
     kp = Path(keep) / ("coupling_" + loop.slug(res["name"]) + ".inp") if keep else None
-    return coupled(res, fasthenry.matrix(m.text, res["freq_Hz"], binary, keep=kp))
+    f = res["freq_Hz"]
+    z = fasthenry.matrix(m.text, f, binary, keep=kp)
+    if widen and m.inputs:
+        first, moved = m.margins, 0.0
+        for k in range(loop.WIDENINGS + 1):
+            i = m.inputs
+            ends = [e[:2] + (loop.wider(g),) + e[3:] for e, g in zip((i["first"], i["second"]), m.margins)]
+            m2 = loop.build_pair(**dict(i, first=ends[0], second=ends[1]))
+            z2 = fasthenry.matrix(m2.text, f, binary)
+            a, b = _mutual(z, f), _mutual(z2, f)
+            moved = 100 * (b - a) / a if a > 0 else 0.0
+            res["margin_check"] = {"margins_mm": list(m2.margins), "M_nH": _sig(b), "moved_pct": round(float(moved), 1)}
+            if abs(moved) <= WIDEN_PCT or k == loop.WIDENINGS:
+                break
+            vars(m).update(vars(m2))
+            z = z2
+        if m.margins != first:
+            m.notes.append(f"M moved by more than {WIDEN_PCT} % when the boxes the pours are meshed in were widened, "
+                           f"so they were taken out to {m.margins[0]:g} and {m.margins[1]:g} mm round the two loops' "
+                           f"pads: set margin = {m.margins[0]:g} on {res['from']!r} and {m.margins[1]:g} on "
+                           f"{res['to']!r} to start there")
+        if abs(moved) > WIDEN_PCT:
+            m.notes.append(f"with the boxes at {res['margin_check']['margins_mm'][0]:g} and "
+                           f"{res['margin_check']['margins_mm'][1]:g} mm M still moves {moved:+.0f} %: set larger "
+                           f"margins on both loops")
+        res.update(filaments=m.filaments, mesh_mm=m.mesh, notes=m.notes)
+        if kp:
+            kp.write_text(m.text)
+    res["margins_mm"] = list(m.margins)
+    return coupled(res, z)
 
 
 def limited(r):

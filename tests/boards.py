@@ -439,10 +439,25 @@ def shared_return(w=0.3):
 def track_out_and_back(reach=15.0, w=0.3):
     """A loop whose track runs far from its parts: P1 and J1 sit 4 mm apart, and the track between them
     goes `reach` mm out and back, over a GND pour on the bottom that P1 and J1 reach through a via each."""
+    return pcb(*_out_and_back(reach, w))
+
+
+def _out_and_back(reach, w):
     x0, y0 = 100.0, 100.0
-    return pcb(part("P1", x0, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
-               part("J1", x0 + 4, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
-               track("SIG", x0, y0, x0, y0 - reach, w), track("SIG", x0, y0 - reach, x0 + 4, y0 - reach, w),
-               track("SIG", x0 + 4, y0 - reach, x0 + 4, y0, w),
-               via("GND", x0, y0 + 1.0), via("GND", x0 + 4, y0 + 1.0),
-               pour("GND", "B.Cu", x0 - 10, y0 - reach - 6, x0 + 14, y0 + 6))
+    return [part("P1", x0, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+            part("J1", x0 + 4, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+            track("SIG", x0, y0, x0, y0 - reach, w), track("SIG", x0, y0 - reach, x0 + 4, y0 - reach, w),
+            track("SIG", x0 + 4, y0 - reach, x0 + 4, y0, w),
+            via("GND", x0, y0 + 1.0), via("GND", x0 + 4, y0 + 1.0),
+            pour("GND", "B.Cu", x0 - 10, y0 - reach - 6, x0 + 14, y0 + 6)]
+
+
+def out_and_back_beside(reach=8.0, w=0.3):
+    """track_out_and_back, with a second loop of its own nets beside the far end of its track: P2 and J2
+    at x = 110 and 113, y = 92 to 93, joined by a C track that goes 3 mm further out (y = 89) and back."""
+    x, y = 110.0, 100.0 - reach
+    return pcb(*_out_and_back(reach, w),
+               part("P2", x, y, [("1", 0, 0, "C"), ("2", 0, 1.0, "D")]),
+               part("J2", x + 3, y, [("1", 0, 0, "C"), ("2", 0, 1.0, "D")]),
+               track("C", x, y, x, y - 3, w), track("C", x, y - 3, x + 3, y - 3, w), track("C", x + 3, y - 3, x + 3, y, w),
+               track("D", x, y + 1.0, x + 3, y + 1.0, w))

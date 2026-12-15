@@ -32,10 +32,12 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
   a single bar` mean the number rests on an approximation there. Set a smaller `mesh` for that loop
   and run it again; if the inductance moves by more than a few percent, keep the smaller mesh.
   Every loop is also solved again in a box further out (`margin_check`), because a box that cuts off
-  the return current spreading in a pour raises the inductance. Where it moves by more than 5 %, the
-  wider box is kept and checked in turn, and the note `the box was taken out from A to B mm` names
-  the `margin` to write on the loop so later runs, and the couplings that use it, start there.
-  `still moves` means it never settled: set a larger `margin` yourself.
+  the return current spreading in a pour raises the inductance, and the area even more. Where the
+  inductance moves by more than 5 % or the area by more than 10 %, the wider box is kept and checked
+  in turn, and the note `the box was taken out from A to B mm` names the `margin` to write on the
+  loop so later runs start there. `still moves` means it never settled: set a larger `margin`
+  yourself. A coupling is checked the same way, with both loops' boxes widened, and settles when M
+  moves by 10 % or less; its note names the margin for each loop.
 - **Read the notes on each rail.** Every rail is solved twice, on its grid and on one twice as
   coarse, and `mesh_check.moved_pct` says how far the drop moved. A note `the drop moves N % between
   ...` means the copper has detail the grid does not settle (a neck, the end of a slot, a short narrow
@@ -274,7 +276,7 @@ key changes meaning or goes away.
 | `sidecar.sha256` | the sidecar file it was made from |
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
 | `selftest.notes[]` | what the reader did not read |
-| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `margin_check` (`margin_mm`, `L_nH`, `moved_pct`: the solve in the wider box), `cross_check` with `--cross-check` (`solver`, `L_nH`, `R_mOhm`, `apart_pct`, `voxel_mm`, `voxels`, `grid`, `notes[]`, or `error`), `plot`, `model` |
+| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `margin_check` (`margin_mm`, `L_nH`, `moved_pct`, `area_mm2`, `area_moved_pct`: the solve in the wider box), `cross_check` with `--cross-check` (`solver`, `L_nH`, `R_mOhm`, `apart_pct`, `voxel_mm`, `voxels`, `grid`, `notes[]`, or `error`), `plot`, `model` |
 | `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V`, and with `edge_ns` and `switch_kHz` what the loop radiates by itself at 3 m: `field_dBuV_m`, `field_uV_m` (rms, the most any harmonic radiates) and `field_from_MHz` (where that level is reached) |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
@@ -288,7 +290,7 @@ key changes meaning or goes away.
 | `keepouts[]` | per keep-out: `name`, `status` (`ok`, `over`, `error` with `detail`), `what` (the area in words), `around`, `box` (`x0`, `y0`, `x1`, `y1`), `area_mm2`, `copper_mm2` (inside, summed over the layers), `max_mm2`, `allowed` (`nets`, `parts`), `layers[]` (`layer`, `copper_mm2`, `copper[]`: `net`, `mm2`, `what`, the most copper first; `nearest_mm`: on a clear layer, how far outside the area its nearest copper is, when within 20 mm), `notes[]`, `plot` |
 | `keepouts_since` | per keep-out `change` (`same`, `moved`, `new`) with `was_copper_mm2` and `was_status` |
 | `clearance_since` | `new[]` and `gone[]`: places too close now and not in the record before, and the other way round, by `a`, `b`, `layer` and `rule` |
-| `couplings[]` | per coupling: `name`, `from`, `to`, `status` (`ok`, `over`, `open`, `error` with `detail`), `freq_Hz`, `M_nH`, `k`, `shared_mOhm`, `L_from_nH` and `L_to_nH` (each loop closed through its port's part, in the model of the two), `max_nH`, `max_mV`, `switching` (`current_A`, `edge_ns` of the `from` loop, `edge_mV`: M × dI/dt, `shared_mV`: I × shared R, `victim_mV`: the two added), `over[]`, `notes[]`, `filaments`, `nets`, `mesh_mm`, `plot`, `model` |
+| `couplings[]` | per coupling: `name`, `from`, `to`, `status` (`ok`, `over`, `open`, `error` with `detail`), `freq_Hz`, `M_nH`, `k`, `shared_mOhm`, `L_from_nH` and `L_to_nH` (each loop closed through its port's part, in the model of the two), `max_nH`, `max_mV`, `switching` (`current_A`, `edge_ns` of the `from` loop, `edge_mV`: M × dI/dt, `shared_mV`: I × shared R, `victim_mV`: the two added), `over[]`, `notes[]`, `filaments`, `nets`, `mesh_mm`, `margins_mm` (each loop's, as used), `margin_check` (`margins_mm`, `M_nH`, `moved_pct`: the solve with both boxes wider), `plot`, `model` |
 | `loops_since.couplings[]`, `loops_since.couplings_removed` | per coupling `change` (`same`, `moved`: M moved by more than 2 % or the result changed, `new`) with `was_M_nH` and `was_status`; the couplings in the earlier record and not in the sidecar file now |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 

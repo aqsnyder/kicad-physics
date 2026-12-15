@@ -9,7 +9,7 @@ from kicad_physics import board, cli
 from kicad_physics.checks import coupling
 from kicad_physics.solvers import fasthenry
 
-from boards import rectangle_loop, shared_return, two_loops
+from boards import out_and_back_beside, rectangle_loop, shared_return, two_loops
 
 try:
     fasthenry.find_binary()
@@ -207,3 +207,17 @@ def test_a_coupling_that_names_no_loop_fails_the_run(tmp_path, capsys):
     (tmp_path / "t.physics.toml").write_text(SIDECAR.replace('to = "sensor"', 'to = "sensr"'))
     assert cli.main(["loops", str(board_file), "--no-record"]) == 1
     assert "| ERROR: `to` names 'sensr', which is not the name of any [[loop]]" in capsys.readouterr().out
+
+
+@solver
+def test_a_coupling_whose_boxes_cut_off_the_return_is_widened(tmp_path):
+    loops = [{"name": "out", "port": "P1:1-2", "path": ["J1:2-1"], "margin": 3.0},
+             {"name": "beside", "port": "P2:1-2", "path": ["J2:2-1"], "margin": 3.0}]
+    cp = {"from": "out", "to": "beside"}
+    narrow = solved(tmp_path, out_and_back_beside(), dict(cp, margin_check=False), loops=loops, freq=1e7)
+    wide = solved(tmp_path, out_and_back_beside(), cp, loops=loops, freq=1e7)
+    assert narrow["status"] == wide["status"] == "ok"
+    assert narrow["margins_mm"] == [3.0, 3.0] and "margin_check" not in narrow and "widen" not in narrow
+    assert min(wide["margins_mm"]) > 3.0 and abs(wide["margin_check"]["moved_pct"]) <= coupling.WIDEN_PCT
+    assert wide["M_nH"] < 0.9 * narrow["M_nH"]       # the return under the far end of the track is in the box
+    assert any("set margin =" in n for n in wide["notes"])
