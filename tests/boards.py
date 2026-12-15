@@ -8,22 +8,47 @@ def pcb(*items, thickness=1.0):
 
 def part(ref, x, y, pads, rot=0, layer="F.Cu"):
     """pads: [(name, dx, dy, net)], each 0.4 x 0.4 mm."""
-    ps = "".join(f' (pad "{n}" smd rect (at {dx} {dy} {rot}) (size 0.4 0.4) (layers "{layer}") (net "{net}"))'
-                 for n, dx, dy, net in pads)
+    ps = "".join(f' (pad "{n}" smd rect (at {dx} {dy} {rot}) (size 0.4 0.4) (layers "{layer}") (net "{net}")'
+                 f' (uuid "{ref}-{n}"))' for n, dx, dy, net in pads)
     return f' (footprint "t:{ref}" (layer "{layer}") (at {x} {y} {rot}) (property "Reference" "{ref}"){ps})'
 
 
-def track(net, x1, y1, x2, y2, w=0.3, layer="F.Cu"):
-    return f' (segment (start {x1} {y1}) (end {x2} {y2}) (width {w}) (layer "{layer}") (net "{net}"))'
+def track(net, x1, y1, x2, y2, w=0.3, layer="F.Cu", mask=False):
+    """mask=True writes the track as KiCad does when its solder mask is opened: (layers "F.Cu" "F.Mask")."""
+    on = f'(layers "{layer}" "{layer[0]}.Mask")' if mask else f'(layer "{layer}")'
+    return f' (segment (start {x1} {y1}) (end {x2} {y2}) (width {w}) {on} (net "{net}"))'
 
 
 def via(net, x, y):
     return f' (via (at {x} {y}) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "{net}"))'
 
 
+def _pts(points):
+    return "(pts " + " ".join(f"(xy {x} {y})" for x, y in points) + ")"
+
+
 def pour(net, layer, x0, y0, x1, y1):
-    pts = " ".join(f"(xy {x} {y})" for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
-    return f' (zone (net "{net}") (layer "{layer}") (filled_polygon (layer "{layer}") (pts {pts})))'
+    return poured(net, layer, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+
+def poured(net, layer, *outlines):
+    """A filled zone with one or more filled outlines."""
+    fills = " ".join(f'(filled_polygon (layer "{layer}") {_pts(o)})' for o in outlines)
+    return f' (zone (net "{net}") (layer "{layer}") {fills})'
+
+
+def drawn(net, layer, points, width=0.0, fill=True):
+    """Copper drawn as a graphic polygon and given a net, as KiCad 9 and 10 allow."""
+    return (f' (gr_poly {_pts(points)} (stroke (width {width}) (type solid)) (fill {"yes" if fill else "no"})'
+            f' (layer "{layer}") (net "{net}"))')
+
+
+def custom_part(ref, x, y, net, points, rot=0, width=0.0):
+    """A part with one pad "1": a 0.4 mm square anchor plus a polygon given in the pad's own frame."""
+    return (f' (footprint "t:{ref}" (layer "F.Cu") (at {x} {y} {rot}) (property "Reference" "{ref}")'
+            f' (pad "1" smd custom (at 0 0 {rot}) (size 0.4 0.4) (layers "F.Cu") (net "{net}")'
+            f' (options (clearance outline) (anchor rect))'
+            f' (primitives (gr_poly {_pts(points)} (width {width}) (fill yes)))))')
 
 
 def rectangle_loop(a=20.0, b=10.0, w=0.3):
@@ -52,3 +77,56 @@ def trace_over_plane(length=20.0, w=0.3, plane=True):
         items += [track("GND", x0, y0 + 1.0, x0, y0 + 5, w), track("GND", x0, y0 + 5, x0 + length, y0 + 5, w),
                   track("GND", x0 + length, y0 + 5, x0 + length, y0 + 1.0, w)]
     return pcb(*items)
+
+
+def trace_over_pinched_plane(pinched=True, neck=True):
+    """A top-side trace from P1 to J1 over a bottom pour. pinched=True cuts the pour into two halves that
+    overlap only in a 0.2 mm square at their corners, placed between the nodes of a 0.5 mm grid;
+    neck=False takes that overlap away too, which leaves the loop open."""
+    items = [part("P1", 100, 100, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+             part("J1", 120, 100, [("1", 0, 0, "SIG"), ("2", 0, 4.0, "GND")]),
+             track("SIG", 100, 100, 120, 100), via("GND", 100, 101), via("GND", 120, 104)]
+    if not pinched:
+        return pcb(*items, pour("GND", "B.Cu", 95, 95, 125, 107))
+    edge = 110.35 if neck else 110.1
+    return pcb(*items, poured("GND", "B.Cu", [(95, 95), (edge, 95), (edge, edge - 8), (95, edge - 8)],
+                              [(110.15, 102.15), (125, 102.15), (125, 107), (110.15, 107)]))
+
+
+def pad_on_a_finger():
+    """P1 pad 2 sits on a finger of pour 0.4 mm wide, between the lines of a 1 mm grid; the body of the
+    pour, and its nearest grid node, are 1.7 mm away."""
+    return pcb(part("P1", 100.4, 99.3, [("1", 0, -1.0, "A"), ("2", 0, 0, "B")]),
+               part("J1", 110, 102, [("1", 0, -3.7, "A"), ("2", 0, 0, "B")]),
+               track("A", 100.4, 98.3, 110, 98.3),
+               poured("B", "F.Cu", [(98, 101), (112, 101), (112, 103), (98, 103)],
+                      [(100.2, 99.0), (100.6, 99.0), (100.6, 101.2), (100.2, 101.2)]))
+
+
+def trace_with_a_far_return(length=20.0, reach=12.0):
+    """A top-side trace from P1 to J1 whose return is a U of poured copper on the bottom that swings
+    `reach` mm away from the pads: further than the default margin."""
+    x0, y0 = 100.0, 100.0
+    x1 = x0 + length
+    return pcb(part("P1", x0, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+               part("J1", x1, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+               track("SIG", x0, y0, x1, y0),
+               via("GND", x0, y0 + 1.0), via("GND", x1, y0 + 1.0),
+               poured("GND", "B.Cu",
+                      [(x0 - 1, y0), (x0 + 1, y0), (x0 + 1, y0 + reach), (x0 - 1, y0 + reach)],
+                      [(x1 - 1, y0), (x1 + 1, y0), (x1 + 1, y0 + reach), (x1 - 1, y0 + reach)],
+                      [(x0 - 1, y0 + reach - 2), (x1 + 1, y0 + reach - 2), (x1 + 1, y0 + reach), (x0 - 1, y0 + reach)]))
+
+
+def slanted_loop(pieces=1, digits=4):
+    """A track loop with one slanted side. With pieces > 1 the slanted side is drawn as that many
+    end-to-end segments whose joints are rounded to `digits` decimals, as a layout tool saves them: the
+    pieces then differ in direction by a few microradians."""
+    a, b = (100.0, 110.0), (97.0, 100.0)
+    pts = [(round(a[0] + (b[0] - a[0]) * k / pieces, digits), round(a[1] + (b[1] - a[1]) * k / pieces, digits))
+           for k in range(pieces + 1)]
+    side = [track("A", p[0], p[1], q[0], q[1]) for p, q in zip(pts, pts[1:])]
+    return pcb(part("P1", 110, 110, [("1", -0.5, 0, "A"), ("2", 0.5, 0, "B")]),
+               part("J1", 110, 100, [("1", -0.5, 0, "A"), ("2", 0.5, 0, "B")]),
+               track("A", 109.5, 110, 100, 110), *side, track("A", 97, 100, 109.5, 100),
+               track("B", 110.5, 110, 120, 110), track("B", 120, 110, 120, 100), track("B", 120, 100, 110.5, 100))

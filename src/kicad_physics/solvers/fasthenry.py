@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -23,8 +22,8 @@ def find_binary(explicit=None):
     for c in (explicit, os.environ.get("FASTHENRY"), shutil.which("fasthenry"), DEFAULT_DIR / "fasthenry"):
         if c and Path(c).is_file():
             return str(c)
-    raise SolverError("fasthenry not found. Build it with kicad-loop-inductance-fasthenry, or put your own on "
-                      "PATH, set FASTHENRY=/path/to/fasthenry or pass --fasthenry")
+    raise SolverError("fasthenry not found. Build it with `kicad-physics fasthenry`, or put your own on PATH, "
+                      "set FASTHENRY=/path/to/fasthenry or pass --fasthenry")
 
 
 def build(dest=None):
@@ -45,23 +44,6 @@ def build(dest=None):
         dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / "bin" / "fasthenry", dest / "fasthenry")
     return dest / "fasthenry"
-
-
-def build_main(argv=None):
-    """kicad-loop-inductance-fasthenry [DIR]: build FastHenry into DIR (default ~/.local/bin)."""
-    import argparse
-    ap = argparse.ArgumentParser(prog="kicad-loop-inductance-fasthenry", description=(
-        "Build FastHenry (the MIT inductance solver) from source at a pinned commit and install the binary. "
-        "Needs git, make and a C compiler; takes about 20 seconds."))
-    ap.add_argument("dir", nargs="?", help=f"where the binary goes (default {DEFAULT_DIR}, which "
-                                           "kicad-loop-inductance also searches)")
-    a = ap.parse_args(argv)
-    try:
-        print(f"installed {build(a.dir)}")
-    except SolverError as e:
-        print(f"kicad-loop-inductance-fasthenry: {e}", file=sys.stderr)
-        return 2
-    return 0
 
 
 def solve(text, freq, binary=None, keep=None, timeout=1800):

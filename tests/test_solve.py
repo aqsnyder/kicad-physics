@@ -1,16 +1,19 @@
 """Physics checks against textbook values. Skipped where fasthenry isn't installed."""
+import json
 import math
 
 import pytest
 
-from kicad_loop_inductance import board, cli, fasthenry, model
+from kicad_physics import board, cli
+from kicad_physics.checks import loop as model
+from kicad_physics.solvers import fasthenry
 
-from boards import rectangle_loop, trace_over_plane
+from boards import rectangle_loop, slanted_loop, trace_over_pinched_plane, trace_over_plane
 
 try:
     fasthenry.find_binary()
 except fasthenry.SolverError:
-    pytestmark = pytest.mark.skip(reason="fasthenry not installed (run kicad-loop-inductance-fasthenry)")
+    pytestmark = pytest.mark.skip(reason="fasthenry not installed (run `kicad-physics fasthenry`)")
 
 MU0 = 4e-7 * math.pi
 
@@ -41,12 +44,89 @@ def test_trace_over_a_pour_is_a_microstrip(tmp_path):
     assert no_plane > 1.5 * with_plane
 
 
+def test_a_pinched_plane_adds_inductance(tmp_path):
+    _, whole = solve(tmp_path, trace_over_pinched_plane(pinched=False), "P1:1-2", ["J1:2-1"], 1e7, mesh=0.5)
+    _, pinched = solve(tmp_path, trace_over_pinched_plane(), "P1:1-2", ["J1:2-1"], 1e7, mesh=0.5)
+    assert 1.1 * whole < pinched < 3 * whole          # the return current has to squeeze through the neck
+
+
+def test_a_side_drawn_in_pieces_solves_like_one_segment(tmp_path):
+    # the pieces differ in direction by a few microradians: FastHenry takes filaments as parallel only
+    # below 0.3 urad, and its formula for the rest blows up when they touch end to end
+    _, one = solve(tmp_path, slanted_loop(pieces=1), "P1:1-2", ["J1:2-1"], 1e6)
+    _, three = solve(tmp_path, slanted_loop(pieces=3), "P1:1-2", ["J1:2-1"], 1e6)
+    assert three == pytest.approx(one, rel=0.01)
+
+
 def test_cli_fails_over_the_limit(tmp_path, capsys):
     (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
-    (tmp_path / "t.loops.toml").write_text(
+    (tmp_path / "t.physics.toml").write_text(
         'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 5\n')
-    assert cli.main([str(tmp_path / "t.kicad_pcb")]) == 1
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb")]) == 1
     assert "OVER LIMIT" in capsys.readouterr().out
+    (tmp_path / "t.physics.toml").write_text(
+        'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 100\n')
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb")]) == 0
+
+
+def test_the_old_command_and_sidecar_name_still_work(tmp_path, capsys):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
     (tmp_path / "t.loops.toml").write_text(
         'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 100\n')
-    assert cli.main([str(tmp_path / "t.kicad_pcb")]) == 0
+    assert cli.legacy_loops_main([str(tmp_path / "t.kicad_pcb")]) == 0
+    err = capsys.readouterr().err
+    assert "kicad-physics loops" in err and "t.physics.toml" in err
+
+
+SIDECAR = 'freq = 1e6\n[[loop]]\nname = "big loop"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 100\n'
+
+
+def test_all_runs_every_check_and_writes_the_study_records(tmp_path, capsys):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR)
+    assert cli.main(["all", str(tmp_path / "t.kicad_pcb")]) == 0
+    out = capsys.readouterr().out
+    assert "2 read as one piece of copper" in out and "| big loop |" in out
+    folder = tmp_path / "t.physics"
+    assert (folder / "selftest" / "report.html").exists()
+    summary = json.loads((folder / "loops" / "summary.json").read_text())
+    (loop,) = summary["loops"]
+    assert summary["status"] == "ok" and 40 < loop["L_nH"] < 80 and "FastHenry" in summary["solver"]
+    assert summary["sidecar"]["file"] == "t.physics.toml" and len(summary["board"]["sha256"]) == 64
+    assert (folder / "loops" / loop["plot"]).stat().st_size > 1000
+    assert (folder / "loops" / loop["model"]).read_text().startswith("* kicad-physics loop")
+    assert (folder / "loops" / "inputs" / "t.physics.toml").read_text() == SIDECAR
+    html = (folder / "loops" / "report.html").read_text()
+    assert "data:image/png;base64," in html and "big loop" in html and "<script" not in html
+    assert "| big loop |" in (folder / "loops" / "report.md").read_text()
+
+
+def test_all_fails_when_a_check_fails(tmp_path):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR.replace("100", "5"))
+    assert cli.main(["all", str(tmp_path / "t.kicad_pcb"), "--no-record"]) == 1
+    assert not (tmp_path / "t.physics").exists()
+
+
+def test_a_run_says_how_far_each_loop_moved_since_the_record(tmp_path, capsys):
+    board_file = tmp_path / "t.kicad_pcb"
+    board_file.write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR)
+    assert cli.main(["loops", str(board_file)]) == 0
+    assert "Since" not in capsys.readouterr().out
+    assert cli.main(["loops", str(board_file), "--no-record"]) == 0
+    assert "No loop has moved since the record of" in capsys.readouterr().out
+    board_file.write_text(rectangle_loop(b=5.0))      # the loop is made half as tall
+    (tmp_path / "t.physics.toml").write_text(SIDECAR.replace("100", "30") + '[[loop]]\nname = "again"\n'
+                                             'port = "P1:1-2"\npath = ["J1:2-1"]\n')
+    assert cli.main(["loops", str(board_file)]) == 1
+    out = capsys.readouterr().out
+    assert "the board file has changed since" in out and "- again: new, not in that record" in out
+    (line,) = [l for l in out.splitlines() if l.startswith("- big loop:")]
+    assert "nH, was 51.6 (-" in line and "now over the limit, was ok" in line
+    summary = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())
+    assert [r["change"] for r in summary["loops_since"]["loops"]] == ["moved", "new"]
+    assert summary["loops_since"]["loops"][0]["was_L_nH"] == pytest.approx(51.6, abs=0.1)
+    assert "- big loop:" in (tmp_path / "t.physics" / "loops" / "report.md").read_text()
+    assert cli.main(["status", str(board_file)]) == 1          # recorded, current, and failing
+    assert "| loops |" in (out := capsys.readouterr().out) and "FAIL" in out and "STALE" not in out

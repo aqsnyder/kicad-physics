@@ -14,5 +14,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[test]"
-      - run: kicad-loop-inductance-fasthenry
+      - run: kicad-physics fasthenry
       - run: pytest -q

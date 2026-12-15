@@ -3,25 +3,30 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kicad-loop-inductance"
-version = "0.1.1"
-description = "Loop inductance of the switching loops on a KiCad board, solved with FastHenry"
+name = "kicad-physics"
+version = "0.2.0"
+description = "Physics checks on a KiCad board, read straight from the .kicad_pcb: loop inductance today, more to come"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Aaron Snyder" }]
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy>=1.24"]
+dependencies = ["numpy>=1.24", "shapely>=2.0", "matplotlib>=3.7"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
 
 [project.scripts]
-kicad-loop-inductance = "kicad_loop_inductance.cli:main"
-kicad-loop-inductance-fasthenry = "kicad_loop_inductance.fasthenry:build_main"
+kicad-physics = "kicad_physics.cli:main"
+# the 0.1 commands, kept for one release
+kicad-loop-inductance = "kicad_physics.cli:legacy_loops_main"
+kicad-loop-inductance-fasthenry = "kicad_physics.cli:legacy_fasthenry_main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+kicad_physics = ["guide.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
