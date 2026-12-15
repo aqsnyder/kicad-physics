@@ -271,7 +271,7 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.25):
     live = [i for i in range(len(n.keys)) if root(i) == keep]
     name = {i: f"N{i}" for i in live}
 
-    out = [f"* kicad-loop-inductance: {board.path.name}, port {port}, path {' '.join(path)}",
+    out = [f"* kicad-physics loop: {board.path.name}, port {port}, path {' '.join(path)}",
            ".units mm", f".default sigma={SIGMA_CU:g} nhinc=1 nwinc=1"]
     for i in live:
         k = n.keys[i]
@@ -295,3 +295,39 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.25):
     out += [f".external {name[port_nodes[0]]} {name[port_nodes[1]]}",
             f".freq fmin={freq:g} fmax={freq:g} ndec=1", ".end", ""]
     return Model("\n".join(out), cnt, nets, (x0, y0, x1, y1), length)
+
+
+def run(b, lp, cfg, binary=None, keep=None):
+    """Build and solve one [[loop]] table `lp` of the sidecar file `cfg`. Returns its result as a dict."""
+    from pathlib import Path
+
+    from ..solvers import fasthenry
+    freq = float(lp.get("freq", cfg.get("freq", 1e7)))
+    res = {"name": lp.get("name", lp.get("port", "?")), "port": lp.get("port"), "path": lp.get("path", []),
+           "freq_Hz": freq, "max_nH": lp.get("max_nH")}
+    try:
+        m = build(b, lp["port"], lp["path"], freq=freq, margin=float(lp.get("margin", cfg.get("margin", 4.0))),
+                  mesh=float(lp.get("mesh", cfg.get("mesh", 0.5))))
+        res.update(filaments=m.filaments, nets=m.nets)
+        kp = Path(keep) / ("".join(c if c.isalnum() else "_" for c in res["name"]) + ".inp") if keep else None
+        r, l = fasthenry.solve(m.text, freq, binary, keep=kp)
+        res.update(L_nH=round(l * 1e9, 2), R_mOhm=round(r * 1e3, 1))
+        lim = res["max_nH"]
+        res["status"] = "ok" if lim is None or res["L_nH"] <= float(lim) else "over"
+    except KeyError as e:
+        res.update(status="error", detail=f"the loop needs a {e.args[0]!r} entry")
+    except LoopError as e:
+        res.update(status="open", detail=str(e))
+    return res
+
+
+def table(results):
+    rows = ["| Loop | L (nH) | Limit (nH) | R (mΩ) | Result |", "|---|---|---|---|---|"]
+    for r in results:
+        lim = "–" if r.get("max_nH") is None else f"{float(r['max_nH']):g}"
+        if "L_nH" in r:
+            word = {"ok": "ok" if r.get("max_nH") is not None else "measured", "over": "OVER LIMIT"}[r["status"]]
+            rows.append(f"| {r['name']} | {r['L_nH']:.1f} | {lim} | {r['R_mOhm']:.0f} | {word} |")
+        else:
+            rows.append(f"| {r['name']} | – | {lim} | – | {r['status'].upper()}: {r['detail']} |")
+    return "\n".join(rows)

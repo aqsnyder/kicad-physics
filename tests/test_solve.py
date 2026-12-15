@@ -3,14 +3,16 @@ import math
 
 import pytest
 
-from kicad_loop_inductance import board, cli, fasthenry, model
+from kicad_physics import board, cli
+from kicad_physics.checks import loop as model
+from kicad_physics.solvers import fasthenry
 
 from boards import rectangle_loop, trace_over_plane
 
 try:
     fasthenry.find_binary()
 except fasthenry.SolverError:
-    pytestmark = pytest.mark.skip(reason="fasthenry not installed (run kicad-loop-inductance-fasthenry)")
+    pytestmark = pytest.mark.skip(reason="fasthenry not installed (run `kicad-physics fasthenry`)")
 
 MU0 = 4e-7 * math.pi
 
@@ -43,10 +45,19 @@ def test_trace_over_a_pour_is_a_microstrip(tmp_path):
 
 def test_cli_fails_over_the_limit(tmp_path, capsys):
     (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
-    (tmp_path / "t.loops.toml").write_text(
+    (tmp_path / "t.physics.toml").write_text(
         'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 5\n')
-    assert cli.main([str(tmp_path / "t.kicad_pcb")]) == 1
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb")]) == 1
     assert "OVER LIMIT" in capsys.readouterr().out
+    (tmp_path / "t.physics.toml").write_text(
+        'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 100\n')
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb")]) == 0
+
+
+def test_the_old_command_and_sidecar_name_still_work(tmp_path, capsys):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
     (tmp_path / "t.loops.toml").write_text(
         'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 100\n')
-    assert cli.main([str(tmp_path / "t.kicad_pcb")]) == 0
+    assert cli.legacy_loops_main([str(tmp_path / "t.kicad_pcb")]) == 0
+    err = capsys.readouterr().err
+    assert "kicad-physics loops" in err and "t.physics.toml" in err

@@ -2,8 +2,9 @@ import math
 
 import pytest
 
-from kicad_loop_inductance import board, model
-from kicad_loop_inductance.sexpr import parse
+from kicad_physics import board
+from kicad_physics.checks import loop as model
+from kicad_physics.sexpr import parse
 
 from boards import part, pcb, rectangle_loop, track
 
