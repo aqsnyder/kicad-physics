@@ -5,11 +5,11 @@ import math
 import pytest
 
 from kicad_physics import board, cli
-from kicad_physics.checks import rail
+from kicad_physics.checks import rail, sense
 from kicad_physics.solvers import dc
 
-from boards import (bent_track, pad, pcb, planes_joined_by_vias, pour_strip, round_pads_in_a_plane, track,
-                    track_with_two_loads, wide_track)
+from boards import (bent_track, pad, pcb, planes_joined_by_vias, pour_strip, round_pads_in_a_plane,
+                    sense_resistor, track, track_with_two_loads, wide_track)
 
 SIGMA = 5.8e4            # S/mm, copper at 20 °C
 
@@ -219,6 +219,151 @@ def test_a_grid_too_coarse_for_the_copper_is_noted(tmp_path):
     assert "Set mesh = 0.5" in res["notes"][0]
 
 
+# ---- a fault: does the copper outlast the fuse
+
+def heated(a_mm2, ms, start=20.0):
+    """Onderdonk: where copper ends up after `ms` at `a_mm2`, with A in circular mils and t in seconds in
+    I = A * sqrt(log10((Tm - Ta) / (234 + Ta) + 1) / (33 t))."""
+    cmil_per_mm2 = 1973.525
+    return (start + 234) * 10 ** (33 * (a_mm2 / cmil_per_mm2) ** 2 * ms / 1000) - 234
+
+
+def test_a_short_fault_warms_the_track_as_onderdonk_says(tmp_path):
+    b, res = solve(tmp_path, wide_track(w=1.0), fault_A=50, fault_ms=10)
+    f = res["fault"]
+    density = 50 / (1.0 * b.t["F.Cu"])
+    assert f["copper"]["A_mm2"] == pytest.approx(density, rel=0.05) and f["at"] == "J1:1"
+    assert f["end_C"] == pytest.approx(heated(f["copper"]["A_mm2"], 10), abs=1.5)
+    assert heated(density, 10) < f["end_C"] < 1.1 * heated(density, 10)
+    assert res["status"] == "ok" and not f["melts"] and res["notes"] == []
+
+
+def test_a_fault_that_outlasts_the_copper_fails_and_says_when_it_melts(tmp_path):
+    b, res = solve(tmp_path, wide_track(w=1.0), fault_A=50, fault_ms=200)
+    f = res["fault"]
+    melt_s = math.log10((1083 + 234) / (20 + 234)) / (33 * (f["copper"]["A_mm2"] / 1973.525) ** 2)
+    assert res["status"] == "over" and f["melts"] and f["end_C"] == 1083
+    assert f["melts_after_ms"] == pytest.approx(1000 * melt_s, rel=0.01)
+    assert "melts the hardest-worked copper after" in res["over"][0] and "lasts 200 ms" in res["over"][0]
+    assert "melts after" in rail.table([res])
+
+
+def test_copper_that_holds_but_cooks_the_board_is_noted_or_failed(tmp_path):
+    _, res = solve(tmp_path, wide_track(w=1.0), fault_A=50, fault_ms=25)
+    assert res["status"] == "ok" and 260 < res["fault"]["end_C"] < 1083 and "laminate" in res["notes"][0]
+    _, res = solve(tmp_path, wide_track(w=1.0), fault_A=50, fault_ms=25, fault_max_C=260)
+    assert res["status"] == "over" and "limit 260" in res["over"][0]
+
+
+def test_a_via_can_be_what_gives_way(tmp_path):
+    _, res = solve(tmp_path, planes_joined_by_vias(), **ENDS, fault_A=40, fault_ms=20)
+    f = res["fault"]
+    assert f["via"]["A_mm2"] == pytest.approx(40 / dc.barrel_area(0.3, 0.020), rel=0.01)
+    assert f["via"]["hole_mm"] == 0.3 and f["via"]["A"] == pytest.approx(40, rel=1e-3)
+    assert f["via"]["end_C"] > f["copper"]["end_C"] and f["end_C"] == f["via"]["end_C"]
+
+
+def test_a_fault_at_one_load_runs_only_through_the_copper_that_feeds_it(tmp_path):
+    b, res = solve(tmp_path, track_with_two_loads(w=1.0), loads={"U1:1": 1.0, "U2:1": 2.0}, fault_A=50, fault_ms=10,
+                   fault_at="U1:1")
+    f = res["fault"]
+    assert f["at"] == "U1:1" and f["copper"]["x"] < 110.5        # in the first half of the track
+    assert f["copper"]["A_mm2"] == pytest.approx(50 / (1.0 * b.t["F.Cu"]), rel=0.05)
+    _, res = solve(tmp_path, track_with_two_loads(w=1.0), loads={"U1:1": 1.0, "U2:1": 2.0}, fault_A=50, fault_ms=10)
+    assert res["status"] == "error" and "fault_at" in res["detail"]
+    _, res = solve(tmp_path, wide_track(), fault_A=50)
+    assert res["status"] == "error" and "fault_ms" in res["detail"]
+
+
+# ---- sense taps: what the copper adds to a current-sense reading
+
+SENSE = {"name": "charge current", "resistor": "R1", "mOhm": 5.0, "current_A": 10.0, "from": ["P1:1"],
+         "to": ["J1:1"], "taps": ["U1:1", "U1:2"], "temp_C": 20.0}
+
+
+def test_taps_taken_from_the_resistors_pads_add_nothing(tmp_path):
+    res, sides = sense.run(load(tmp_path, sense_resistor()), SENSE, {})
+    assert res["status"] == "ok" and res["error_mV"] == 0 and res["reads_as_mOhm"] == 5.0
+    assert res["ideal_mV"] == 50.0 and [i for i, _ in sides] == [0, 1] and len(res["notes"]) == 2
+    assert "leaves from the pad of R1 itself" in res["notes"][0]
+
+
+def test_a_tap_taken_from_the_power_track_measures_the_track_between(tmp_path):
+    b = load(tmp_path, sense_resistor(tap_in=3.9, tap_out=2.0, w=3.0))
+    res, _ = sense.run(b, SENSE, {})
+    before, after = 10.0 * squares(b, 3.9 / 3.0), 10.0 * squares(b, 2.0 / 3.0)      # mV in the copper inside each tap
+    assert [x["net"] for x in res["sides"]] == ["IN", "OUT"] and [x["tap"] for x in res["sides"]] == ["U1:1", "U1:2"]
+    assert res["sides"][0]["error_mV"] == pytest.approx(before, rel=0.01)
+    assert res["sides"][1]["error_mV"] == pytest.approx(after, rel=0.01)
+    assert res["error_mV"] == pytest.approx(before + after, rel=0.01)
+    assert res["error_pct"] == pytest.approx(100 * (before + after) / 50.0, rel=0.01)
+    assert res["reads_as_mOhm"] == pytest.approx(5.0 + (before + after) / 10.0, rel=0.002)
+    assert res["sides"][0]["path_mOhm"] == pytest.approx(squares(b, (7.4 - 0.25 - 0.5) / 3.0), rel=0.01)
+
+
+def test_a_resistor_with_sense_pads_of_its_own_keeps_the_power_copper_out(tmp_path):
+    text = sense_resistor(tap_in=3.9).replace('(net "IN") (uuid "U1-1")', '(net "SP") (uuid "U1-1")')
+    text = text[:text.rindex(")")] + pad("R1", 108.4, 100, "SP", 0.4, 0.4).replace('(pad "1"', '(pad "E1"') + "\n)\n"
+    res, sides = sense.run(load(tmp_path, text), SENSE, {})
+    assert res["status"] == "ok" and [i for i, _ in sides] == [1]          # only the far side is solved
+    assert res["sides"][0]["error_mV"] == 0 and res["sides"][0]["own_pad_net"] == "SP"
+    assert "sense pad of its own" in res["notes"][0]
+
+
+def test_a_sense_error_over_its_limit_fails(tmp_path):
+    b = load(tmp_path, sense_resistor(tap_in=3.9))
+    res, _ = sense.run(b, SENSE | {"max_error_pct": 2.0}, {})
+    assert res["status"] == "over" and "limit 2" in res["over"][0]
+    res, _ = sense.run(b, SENSE | {"max_error_pct": 20.0}, {})
+    assert res["status"] == "ok"
+
+
+@pytest.mark.parametrize("change, said", [
+    ({"taps": ["U1:1", "P1:1"]}, "one pad on each side of R1"),
+    ({"to": ["U1:1"]}, "two sides of R1"),
+    ({"resistor": "R9"}, "no part R9"),
+    ({"from": ["J1:1"], "to": ["P1:1"], "taps": ["U1:1"]}, "one pad on each side"),
+    ({"mOhm": 0}, "more than zero"),
+])
+def test_a_sense_table_that_is_written_wrong_says_how(tmp_path, change, said):
+    res, sides = sense.run(load(tmp_path, sense_resistor()), SENSE | change, {})
+    assert res["status"] == "error" and said in res["detail"] and sides is None
+    res, _ = sense.run(load(tmp_path, sense_resistor()), {"name": "x", "resistor": "R1"}, {})
+    assert res["status"] == "error" and "needs `mOhm`" in res["detail"]
+
+
+SENSES = ('[[sense]]\nname = "charge current"\nresistor = "R1"\nmOhm = 5.0\ncurrent_A = 10\nfrom = ["P1:1"]\n'
+          'to = ["J1:1"]\ntaps = ["U1:1", "U1:2"]\nmax_error_pct = 2\n')
+
+
+def test_sense_taps_run_with_the_rails_and_go_into_their_record(tmp_path, capsys):
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(sense_resistor(tap_in=3.9))
+    (tmp_path / "t.physics.toml").write_text(
+        SENSES + '[[rail]]\nname = "feed"\nfrom = ["P1:1"]\nto = ["R1:1"]\ncurrent_A = 10\nfault_A = 60\n'
+                 'fault_ms = 5\n')
+    assert cli.main(["status", str(p)]) == 1
+    assert "| rails |" in capsys.readouterr().out
+    assert cli.main(["rails", str(p)]) == 1
+    out = capsys.readouterr().out
+    assert "| charge current | R1, 5 mΩ | 10 | 50.00 |" in out and "OVER LIMIT: the copper adds 13.1 %" in out          # at 25 °C
+    assert "| After the fault |" in out and "| feed |" in out
+    folder = tmp_path / "t.physics" / "rails"
+    summary = json.loads((folder / "summary.json").read_text())
+    (tap,) = summary["senses"]
+    assert summary["status"] == "fail" and summary["rails"][0]["status"] == "ok"
+    assert summary["rails"][0]["fault"]["ms"] == 5 and tap["status"] == "over"
+    assert tap["sides"][0]["rail"]["net"] == "IN" and tap["sides"][0]["rail"]["R_mOhm"] > 1
+    for side in tap["sides"]:
+        assert (folder / side["plot"]).stat().st_size > 5000
+    md = (folder / "report.md").read_text()
+    assert "Of 1 rail and 1 sense tap: 1 over its limit" in md and "Copper between the taps adds" in md
+    assert "Onderdonk" in md
+    (tmp_path / "t.physics.toml").write_text(SENSES.replace("max_error_pct = 2", "max_error_pct = 20"))
+    assert cli.main(["all", str(p), "--no-record", "--rail", "charge"]) == 0
+    assert "| charge current |" in capsys.readouterr().out
+
+
 # ---- the command and its study record
 
 RAILS = ('[rails]\ntemp_C = 20\n[[rail]]\nname = "feed to the first part"\nfrom = ["P1:1"]\nto = ["U1:1"]\n'
@@ -292,7 +437,7 @@ def test_a_run_of_some_rails_leaves_the_record_of_all_of_them(tmp_path, capsys):
     assert cli.main(["rails", str(p), "--rail", "both", "--out", str(tmp_path / "part")]) == 0
     assert len(json.loads((tmp_path / "part" / "rails" / "summary.json").read_text())["rails"]) == 1
     assert cli.main(["rails", str(p), "--rail", "no such rail"]) == 2
-    assert "lists no rails matching --rail" in capsys.readouterr().err
+    assert "lists no rails or sense taps matching --rail" in capsys.readouterr().err
 
 
 def test_a_new_record_drops_the_figures_of_rails_that_are_gone(tmp_path):

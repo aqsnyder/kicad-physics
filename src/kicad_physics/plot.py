@@ -301,7 +301,8 @@ def rail(board, copper, sv, result, path):
     layers = sorted(sorted(layers, key=lambda q: -loss[q])[:4], key=board.copper.index) or board.copper[:1]
     busy = live & (dens > 0.1 * top_j) & np.isin(on, layers)      # the view: where the copper is worked hardest,
     main = [v for v in sv.vias if v[0] >= 0.1 * s.current]         # the terminals, and the vias that matter
-    whole = [pad_skel(p)[0].buffer(max(pad_skel(p)[1], 1e-6)).bounds for p in ends]      # each terminal pad, whole
+    whole = [pad_skel(p)[0].buffer(max(pad_skel(p)[1], 1e-6)).bounds                     # each terminal pad and
+             for p in ends + [p for _, p in sv.taps]]                                    # sense tap, whole
     xs = [q[k] for q in whole for k in (0, 2)] + xy[busy, 0].tolist() + [v[1] for v in main]
     ys = [q[k] for q in whole for k in (1, 3)] + xy[busy, 1].tolist() + [v[2] for v in main]
     x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
@@ -339,11 +340,17 @@ def rail(board, copper, sv, result, path):
                     im.set_clip_path(PathPatch(clip, transform=ax.transData))
             ends_here = [(kind, [p for p in pads if layer in p.layers])
                          for kind, pads in [("in", sv.sources)] + [("out", ps) for _, ps, _ in sv.loads]]
-            for _, here in ends_here:
+            taps_here = {}
+            for label, p in sv.taps:
+                if layer in p.layers:
+                    taps_here.setdefault(f"tap {label}", []).append(p)
+            ends_here += list(taps_here.items())
+            for kind, here in ends_here:
                 for p in here:
                     sk, r = pad_skel(p)
                     g = sk.buffer(r, quad_segs=8) if r > 0 else sk
-                    ax.add_patch(PathPatch(_path(g), facecolor="none", edgecolor=INK, linewidth=0.9, zorder=5))
+                    ax.add_patch(PathPatch(_path(g), facecolor="none", edgecolor=INK, linewidth=0.9, zorder=5,
+                                           linestyle=(0, (2.5, 1.5)) if kind.startswith("tap ") else "solid"))
             if row == 0:
                 # Labels go where they cover neither a mark nor each other: each is tried above, below, right
                 # and left of what it names, and a via's figure is left out when none of the four is free.
@@ -381,7 +388,8 @@ def rail(board, copper, sv, result, path):
                         refs = sorted({p.ref for p in here})
                         name = f"{here[0].ref}:{here[0].name}" if len(here) == 1 else f"{', '.join(refs)} ({len(here)} pads)"
                         qs = boxes[kind_i]
-                        place(f"{kind} {name}", 8, min(q[0] for q in qs), min(q[1] for q in qs),
+                        place(kind if kind.startswith("tap ") else f"{kind} {name}", 8,
+                              min(q[0] for q in qs), min(q[1] for q in qs),
                               max(q[2] for q in qs), max(q[3] for q in qs), must=True)
                 for rank, mark in enumerate(marks[:len(shown)]):
                     vx, vy, d, _ = mark
@@ -433,7 +441,11 @@ def rail(board, copper, sv, result, path):
         parts.append(f"peak {result['peak_A_mm2']:.0f} A/mm²")
     if result.get("via_max_A", 0) >= 0.01 * result["current_A"]:
         parts.append(f"largest via {result['via_max_A']:.2f} A")
-    limited = any(k in result for k in ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A"))
+    if "fault" in result:
+        f = result["fault"]
+        parts.append(f"fault of {f['A']:g} A for {f['ms']:g} ms: " + (
+            f"melts after {f['melts_after_ms']:.3g} ms" if f["melts"] else f"ends at {f['end_C']:.0f} °C"))
+    limited = any(k in result for k in ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A", "fault"))
     sub = fig.text(left, down(0.64), "     ".join(parts) + ("" if limited else "     no limit set"), fontsize=10.5,
                    color=INK, va="center")
     if limited:
@@ -446,6 +458,9 @@ def rail(board, copper, sv, result, path):
     keys = [Patch(facecolor="none", edgecolor=INK, linewidth=0.9, label="pad where the current goes in or out"),
             Line2D([], [], linestyle="none", marker="+", markersize=8, markeredgewidth=1.4, color=INK,
                    label="highest current density")]
+    if sv.taps:
+        keys.insert(1, Patch(facecolor="none", edgecolor=INK, linewidth=0.9, linestyle=(0, (2.5, 1.5)),
+                             label="pad a sense tap ends on"))
     if shown:
         keys.append(Line2D([], [], linestyle="none", marker="o", markersize=6, markerfacecolor=SURFACE,
                            markeredgecolor=INK, markeredgewidth=0.7,

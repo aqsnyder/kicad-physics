@@ -203,3 +203,26 @@ def track_with_two_loads(w=1.0):
     """A track from P1 past U1 (10 mm along) to U2 (20 mm along)."""
     return pcb(pad("P1", X0, Y0, "A", 0.5, w + 1), pad("U1", X0 + 10, Y0, "A", 0.5, w + 1),
                pad("U2", X0 + 20, Y0, "A", 0.5, w + 1), track("A", X0, Y0, X0 + 20, Y0, w))
+
+
+def sense_resistor(tap_in=None, tap_out=None, w=3.0):
+    """A sense resistor R1 in a track `w` wide from P1 (net IN) to J1 (net OUT), with an amplifier U1
+    whose pads 1 and 2 are the ends of the sense lines. Each sense line leaves from the resistor's own
+    pad, or, given `tap_in` or `tap_out`, from the power track that many mm before or after the pad."""
+    y, pad_w = 100.0, 1.0
+    xa, xb = 107.4, 112.6                            # the resistor's two pads
+    ja = xa if tap_in is None else xa - pad_w / 2 - tap_in
+    jb = xb if tap_out is None else xb + pad_w / 2 + tap_out
+    return pcb(pad("P1", 100, y, "IN", 0.5, w + 1), pad("J1", 120, y, "OUT", 0.5, w + 1),
+               part_pads("R1", [("1", xa, y, "IN", pad_w, w), ("2", xb, y, "OUT", pad_w, w)]),
+               part_pads("U1", [("1", 109, 104, "IN", 0.4, 0.4), ("2", 111, 104, "OUT", 0.4, 0.4)]),
+               track("IN", 100, y, xa, y, w), track("OUT", xb, y, 120, y, w),
+               track("IN", ja, y, ja, 104, 0.2), track("IN", ja, 104, 109, 104, 0.2),
+               track("OUT", jb, y, jb, 104, 0.2), track("OUT", jb, 104, 111, 104, 0.2))
+
+
+def part_pads(ref, pads):
+    """A part with several pads of any size: pads = [(name, x, y, net, w, h)], in board coordinates."""
+    ps = "".join(f' (pad "{n}" smd rect (at {x} {y}) (size {w} {h}) (layers "F.Cu") (net "{net}") (uuid "{ref}-{n}"))'
+                 for n, x, y, net, w, h in pads)
+    return f' (footprint "t:{ref}" (layer "F.Cu") (at 0 0) (property "Reference" "{ref}"){ps})'

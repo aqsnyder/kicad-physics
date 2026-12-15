@@ -6,6 +6,7 @@ that each draw their own (`loads`). The net's tracks, pours, pads and vias are s
 network at DC (network.py builds it, solvers/dc.py solves it), which gives the drop at every load, the
 resistance, the heat, the current density everywhere and the current in every via.
 """
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -16,6 +17,10 @@ from ..solvers import dc
 from .loop import slug
 
 AVERAGE = 0.5           # mm: the peak current density is the highest average over a square this size
+ONDERDONK = 1.1802e5    # A2 s / mm4 for each tenfold rise of (T + 234 C): Onderdonk's equation for copper,
+                        # I = A * sqrt(log10((Tm - Ta) / (234 + Ta) + 1) / (33 t)), with A in circular mils
+MELTS = 1083.0          # C: copper
+SOFT = 260.0            # C: about where solder has melted and the laminate starts to come apart
 
 
 class RailError(Exception):
@@ -33,6 +38,7 @@ class Solved:
     box: tuple
     vias: list = field(default_factory=list)        # [(amps, x, y, drill)], the largest first
     peak: tuple = None              # (A/mm2, layer, x, y)
+    taps: list = field(default_factory=list)        # [(label, pad)]: sense taps to mark on the drawing
 
 
 def parse_pads(board, spec):
@@ -151,6 +157,69 @@ def _vias(board, n, s):
     return sorted(((i, x, y, hole.get((x, y), 0.0)) for (x, y), i in amps.items()), reverse=True)
 
 
+def heats_to(a_mm2, seconds, start_c):
+    """Where copper carrying `a_mm2` A/mm2 for `seconds` ends up, in C, if none of the heat leaves it
+    (Onderdonk). Capped at the melting point."""
+    decades = a_mm2 ** 2 * seconds / ONDERDONK
+    return MELTS if decades > 3 else min(MELTS, (start_c + 234.0) * 10 ** decades - 234.0)
+
+
+def lasts(a_mm2, start_c, end_c=MELTS):
+    """Seconds for copper at `a_mm2` A/mm2 to go from `start_c` to `end_c` with no heat leaving it."""
+    return ONDERDONK * math.log10((end_c + 234.0) / (start_c + 234.0)) / a_mm2 ** 2 if a_mm2 > 0 else math.inf
+
+
+def _fault(board, copper, rl, defaults, net, n, s, sources, loads, box, mesh, temp_c, plating):
+    """The `fault` entry of a rail's result: where its copper ends up if `fault_A` flows for `fault_ms`."""
+    amps, ms = float(rl["fault_A"]), float(rl.get("fault_ms", defaults.get("fault_ms", 0)))
+    if amps <= 0 or ms <= 0:
+        raise RailError("a fault needs `fault_A`, the current the fault draws, and `fault_ms`, how long the fuse "
+                        "or the protection takes to stop it, both more than zero")
+    limit = float(rl.get("fault_max_C", defaults.get("fault_max_C", MELTS)))
+    if "fault_at" in rl:
+        specs = [rl["fault_at"]] if isinstance(rl["fault_at"], str) else list(rl["fault_at"])
+        pads = [p for sp in specs for p in parse_pads(board, sp)]
+        if any(p.net != net for p in pads):
+            raise RailError(f"`fault_at` must be on the rail's net, {net}")
+        label = ", ".join(specs)
+    elif len(loads) == 1:
+        label, pads = loads[0][0], loads[0][1]
+    else:
+        raise RailError("with `loads`, say where the short is: fault_at = \"REF:PAD\"")
+    if len(loads) == 1 and {id(p) for p in pads} == {id(p) for p in loads[0][1]}:
+        nf, sf, scale = n, s, amps / loads[0][2]     # the same path as the rail's own current, only more of it
+    else:
+        lost = next((p for p in pads if not copper.joined(sources[0], p)), None)
+        if lost is not None:
+            raise RailError(f"no copper on {net} from {_label(sources[0])} to the fault at {_label(lost)}")
+        nf, sf = _solve(board, copper, net, sources, [(label, pads, amps)], box, mesh, temp_c, plating)
+        scale = 1.0
+    out = {"A": amps, "ms": ms, "at": label, "start_C": temp_c, "max_C": limit}
+    spots = []
+    peak = _peak(nf, sf)
+    if peak:
+        spots.append(("copper", peak[0] * scale, {"layer": peak[1], "x": round(peak[2], 2), "y": round(peak[3], 2)}))
+    vias = [(i * scale / dc.barrel_area(hole, plating), i * scale, x, y, hole)
+            for i, x, y, hole in _vias(board, nf, sf) if hole > 0 and i * scale >= 0.01 * amps]
+    if vias:
+        j, i, x, y, hole = max(vias)
+        spots.append(("via", j, {"x": round(x, 3), "y": round(y, 3), "hole_mm": hole, "A": round(i, 2)}))
+    for what, j, at in spots:
+        out[what] = dict(at, A_mm2=round(j, 1), end_C=round(heats_to(j, ms / 1000, temp_c)),
+                         melts_after_ms=round(1000 * lasts(j, temp_c), 2))
+    worst = max((out[what]["end_C"] for what, _, _ in spots), default=temp_c)
+    out.update(end_C=worst, melts=worst >= MELTS,
+               melts_after_ms=min((out[what]["melts_after_ms"] for what, _, _ in spots), default=None))
+    return out
+
+
+def fault_words(f):
+    """A rail's fault result in a few words."""
+    if f["melts"]:
+        return f"melts after {f['melts_after_ms']:.3g} ms"
+    return f"{f['end_C']:.0f} °C"
+
+
 def run(board, rl, cfg, copper=None):
     """Solve one [[rail]] table `rl` of the sidecar file `cfg`. Returns (result, Solved or None)."""
     copper = copper or Copper(board)
@@ -159,7 +228,7 @@ def run(board, rl, cfg, copper=None):
     def setting(key, fallback):
         return float(rl.get(key, defaults.get(key, fallback)))
     res = {"name": rl.get("name") or (rl.get("from") and f"{rl['from']}") or "?"}
-    limits = {k: float(rl[k]) for k in ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A") if k in rl}
+    limits = {k: float(rl[k]) for k in LIMITS if k in rl}
     res.update(limits)
     try:
         sources, loads = _terminals(board, rl)
@@ -241,9 +310,27 @@ def run(board, rl, cfg, copper=None):
         except dc.Open:
             notes.append(f"a grid of {2 * mesh:g} mm loses this rail's copper, so there is no coarser result to "
                          f"compare with")
+    over = []
+    if "fault_A" in rl:
+        try:
+            f = res["fault"] = _fault(board, copper, rl, defaults, net, n, s, sources, loads, box, mesh, temp_c,
+                                      plating / 1000)
+        except RailError as e:
+            res.update(status="error", detail=str(e))
+            return res, None
+        hot = max((k for k in ("copper", "via") if k in f), key=lambda k: f[k]["end_C"], default=None)
+        where = {"copper": "the hardest-worked copper", "via": "the hardest-worked via"}.get(hot, "the copper")
+        if f["melts"]:
+            over.append(f"a fault of {f['A']:g} A melts {where} after {f['melts_after_ms']:.3g} ms, and it lasts "
+                        f"{f['ms']:g} ms")
+        elif f["end_C"] > f["max_C"]:
+            over.append(f"a fault of {f['A']:g} A for {f['ms']:g} ms takes {where} to {f['end_C']:.0f} °C, limit "
+                        f"{f['max_C']:g}")
+        elif f["end_C"] > SOFT:
+            notes.append(f"the copper outlasts the fault but reaches {f['end_C']:.0f} °C: above about {SOFT:g} °C "
+                         f"solder has melted and the laminate is damaged. Set fault_max_C to fail on that")
     res["notes"] = notes
 
-    over = []
     for key, value, unit in (("max_drop_mV", worst, "mV"), ("max_mOhm", res.get("R_mOhm"), "mΩ"),
                              ("max_A_mm2", res.get("peak_A_mm2"), "A/mm²"), ("max_via_A", res.get("via_max_A"), "A")):
         if key in limits and value is not None and value > limits[key]:
@@ -254,42 +341,72 @@ def run(board, rl, cfg, copper=None):
     return res, Solved(net, n, s, sources, loads, box, vias, peak)
 
 
+LIMITS = ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A")
+
+
+def _limited(r):
+    return any(k in r for k in LIMITS) or "fault" in r
+
+
 def _num(r, key, fmt):
     return format(r[key], fmt) if r.get(key) is not None else "–"
 
 
 def _word(r):
     if r["status"] == "ok":
-        return "ok" if any(k in r for k in ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A")) else "measured"
+        return "ok" if _limited(r) else "measured"
     if r["status"] == "over":
         return "OVER LIMIT: " + "; ".join(r["over"])
     return f"{r['status'].upper()}: {r.get('detail', '')}"
 
 
 HEAD = ["Rail", "Net", "I (A)", "R (mΩ)", "Drop (mV)", "Loss (mW)", "Peak (A/mm²)", "Largest via (A)", "Result"]
+FAULT = "After the fault"
+
+
+def head(results):
+    """The table's columns: one more when a rail has a fault declared."""
+    return HEAD[:-1] + [FAULT] + HEAD[-1:] if any("fault" in r for r in results) else HEAD
 
 
 def rows(results):
+    faults = any("fault" in r for r in results)
     return [[r["name"], f"`{r['net']}`" if r.get("net") else "–", _num(r, "current_A", "g"), _num(r, "R_mOhm", ".2f"),
              _num(r, "drop_mV", ".1f"), _num(r, "loss_mW", ".0f"), _num(r, "peak_A_mm2", ".0f"),
-             _num(r, "via_max_A", ".2f") if r.get("vias_carrying") else "–", _word(r)] for r in results]
+             _num(r, "via_max_A", ".2f") if r.get("vias_carrying") else "–",
+             *([fault_words(r["fault"]) if "fault" in r else "–"] if faults else []), _word(r)] for r in results]
+
+
+def markdown(columns, lines):
+    out = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
+    return "\n".join(out + ["| " + " | ".join(str(c).replace("|", "\\|") for c in row) + " |" for row in lines])
 
 
 def table(results):
-    out = ["| " + " | ".join(HEAD) + " |", "|" + "---|" * len(HEAD)]
-    return "\n".join(out + ["| " + " | ".join(str(c).replace("|", "\\|") for c in row) + " |" for row in rows(results)])
+    return markdown(head(results), rows(results))
 
 
-def headline(results):
+def _count(n, what):
+    return f"{n} {what}{'s' if n != 1 else ''}"
+
+
+def headline(results, senses=()):
     """One sentence for the top of the record."""
-    n = len(results)
-    broken = [r for r in results if r["status"] in ("open", "error")]
-    over = [r for r in results if r["status"] == "over"]
-    limited = [r for r in results if any(k in r for k in ("max_drop_mV", "max_mOhm", "max_A_mm2", "max_via_A"))]
+    n, both = len(results), list(results) + list(senses)
+    broken = [r for r in both if r["status"] in ("open", "error")]
+    over = [r for r in both if r["status"] == "over"]
+    limited = [r for r in results if _limited(r)] + [r for r in senses if "max_error_pct" in r]
+    what = " and ".join(_count(len(x), name) for x, name in ((results, "rail"), (senses, "sense tap")) if x)
     if broken or over:
         parts = ([f"{len(over)} over {'its limit' if len(over) == 1 else 'their limits'}"] if over else []) + (
             [f"{len(broken)} not solved"] if broken else [])
-        return f"Of {n} rail{'s' if n != 1 else ''}: " + ", ".join(parts)
+        return f"Of {what}: " + ", ".join(parts)
+    if senses:
+        if len(limited) == len(both):
+            return f"{what[0].upper()}{what[1:]}: all within their limits"
+        return f"{what[0].upper()}{what[1:]}: all solved" + (
+            f", and the {len(limited)} with limits are within them" if limited else
+            "; no limits are set, so the values are measurements only")
     if n == 1:
         return "The rail is within its limits" if limited else "The rail is solved; no limit is set for it"
     if len(limited) == n:
@@ -349,21 +466,26 @@ def since_lines(s, results):
     return [f"Since {report.since_head(s)}:"] + [f"- {line}" for line in out]
 
 
-def write_record(folder, board, copper, sidecar, solved, prov, moved=None):
-    """Write the study record of a run: `solved` is [(result, Solved or None)]; `moved` is what since()
-    returned. Returns the path of report.html."""
+def write_record(folder, board, copper, sidecar, solved, prov, moved=None, senses=()):
+    """Write the study record of a run: `solved` is [(result, Solved or None)] for the rails, `senses`
+    [(result, [(side index, Solved)] or None)] for the sense taps; `moved` is what since() returned. Returns the
+    path of report.html."""
     from pathlib import Path
 
     from .. import plot, report
+    from . import sense
     rec = report.Record(folder)
     rec.save("inputs/" + Path(sidecar).name, Path(sidecar).read_text(encoding="utf-8"))
-    results = [r for r, _ in solved]
-    bad = [r for r in results if r["status"] != "ok"]
-    blocks = [("status", not bad, headline(results)),
+    results, taps = [r for r, _ in solved], [r for r, _ in senses]
+    bad = [r for r in results + taps if r["status"] != "ok"]
+    blocks = [("status", not bad, headline(results, taps)),
               ("p", "DC drop in the copper: each rail's net is solved as it is drawn in the board file, with its "
                     "tracks, pours and vias, for the current the sidecar file gives it. Connectors, wires and the "
-                    "parts themselves come on top."),
-              ("table", HEAD, rows(results))]
+                    "parts themselves come on top.")]
+    if results:
+        blocks.append(("table", head(results), rows(results)))
+    if taps:
+        blocks.append(("table", sense.HEAD, sense.rows(taps)))
     lines = since_lines(moved, results)
     if lines:
         blocks.append(("p", lines[0]))
@@ -418,6 +540,50 @@ def write_record(folder, board, copper, sidecar, solved, prov, moved=None):
             blocks.append(("table", ["Via or plated hole at (mm)", "Hole (mm)", "Current (A)"],
                            [[f"({v['x']:.2f}, {v['y']:.2f})", f"{v['hole_mm']:g}", f"{v['A']:.2f}"] for v in r["vias"]
                             if v["A"] >= 0.01 * r["current_A"]]))
+        if "fault" in r:
+            f = r["fault"]
+            blocks.append(("p", f"Fault: {f['A']:g} A to `{f['at']}` for {f['ms']:g} ms, with the copper at "
+                                f"{f['start_C']:g} °C when it starts and none of the heat leaving it (Onderdonk's "
+                                f"equation), so the copper ends no hotter than this."))
+            lines = []
+            for key, what in (("copper", "Hardest-worked copper"), ("via", "Hardest-worked via")):
+                if key in f:
+                    q = f[key]
+                    where = (f"{q['layer']} near ({q['x']:.1f}, {q['y']:.1f}) mm" if key == "copper" else
+                             f"{q['hole_mm']:g} mm hole at ({q['x']:.2f}, {q['y']:.2f}) mm, {q['A']:g} A")
+                    lines.append([what, where, f"{q['A_mm2']:.0f}",
+                                  "melts" if q["end_C"] >= MELTS else f"{q['end_C']:.0f}", f"{q['melts_after_ms']:.3g}"])
+            blocks.append(("table", ["", "Where", "A/mm²", "Ends at (°C)", "Would melt after (ms)"], lines))
+        if r["notes"]:
+            blocks.append(("list", r["notes"]))
+    for k, (r, sides) in enumerate(senses, 1):
+        blocks.append(("h", r["name"]))
+        if sides is None:
+            blocks.append(("p", f"{r['status'].upper()}: {r.get('detail', 'not solved')}"))
+            continue
+        if r["status"] == "over":
+            blocks.append(("p", "Over the limit: " + "; ".join(r["over"]) + "."))
+        blocks.append(("p", f"The amplifier sees the drop of {r['resistor']} plus the drop in whatever power copper "
+                            f"lies between each tap and the pad of {r['resistor']}. A tap carries no current, so "
+                            f"the pad it ends on is at the voltage of the place where it joins that copper."))
+        blocks.append(("table", ["", ""], [
+            ["Resistor", f"`{r['resistor']}`, {r['mOhm']:g} mΩ"],
+            ["Current", f"{r['current_A']:g} A"],
+            ["The resistor's own drop", f"{r['ideal_mV']:.3f} mV"],
+            ["Copper between the taps adds", f"{r['error_mV']:.3f} mV"],
+            ["The reading is off by", f"{r['error_pct']:+.2f} %"],
+            ["The resistor reads as", f"{r['reads_as_mOhm']:.4f} mΩ"]]))
+        blocks.append(("table", ["Side", "Tap ends on", "All the copper on this side (mΩ)",
+                                 "Of it, inside the tap (mΩ)", "which adds (mV)"],
+                       [[f"`{x['net']}`", f"`{x['tap']}`",
+                         f"{x['path_mOhm']:.3f}" if x.get("path_mOhm") is not None else "–",
+                         f"{x['error_mV'] / r['current_A']:.3f}", f"{x['error_mV']:.3f}"] for x in r["sides"]]))
+        for i, sv in sides:
+            x = r["sides"][i]
+            stem = f"sense{k}{'ab'[i]}_{slug(r['name'])[:44]}"
+            plot.rail(board, copper, sv, x["rail"], rec.dir / f"{stem}.png")
+            x["plot"] = x["rail"]["plot"] = f"{stem}.png"
+            blocks.append(("img", f"{stem}.png", f"{r['name']}: the copper of {x['net']}, with the tap at {x['tap']}"))
         if r["notes"]:
             blocks.append(("list", r["notes"]))
     blocks += [("h", "Where this came from"),
@@ -425,6 +591,8 @@ def write_record(folder, board, copper, sidecar, solved, prov, moved=None):
     if board.notes:
         blocks += [("h", "Reader notes"), ("list", board.notes)]
     summary = dict(prov, check="rails", solver=SOLVER, status="ok" if not bad else "fail", rails=results)
+    if taps:
+        summary["senses"] = taps
     if moved is not None:
         summary["rails_since"] = moved
     return rec.write(f"DC rails: {board.path.stem}", blocks, summary)

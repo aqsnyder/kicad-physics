@@ -13,7 +13,7 @@ Three checks are in this version:
 |---|---|---|
 | Reader self-test | `kicad-physics selftest` | Whether the tool sees every net on the board as one piece of copper. Run it first: every other check trusts the copper it finds. |
 | Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry. |
-| DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. |
+| DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. Also whether the copper outlasts the fuse in a fault, and what the copper adds to a current-sense reading. |
 
 `kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
 still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
@@ -257,6 +257,73 @@ tells you whether all the pins of a connector or a power IC are doing their shar
 Current density is not temperature: how warm the copper gets depends on how the heat leaves it. Use
 the peak to find where the copper is worked hardest and to compare layouts of the same rail.
 
+### Will the copper outlast the fuse?
+
+Give a rail the current a fault would draw and the time the fuse or the protection takes to stop it:
+
+```toml
+[[rail]]
+name = "3V3: regulator to the module, transmit burst"
+from = ["U2:5"]
+to = ["U1:8"]
+current_A = 1.2
+fault_A = 12                 # a short at the module
+fault_ms = 40                # until the regulator's limit folds back
+# fault_at = "C5:1"          # where the short is, if not at `to`; needed with `loads`
+# fault_max_C = 260          # fail above this, not only when the copper melts
+```
+
+The check takes the fault current through the same copper, finds the hardest-worked copper and the
+hardest-worked via, and works out how hot each gets in that time if none of the heat leaves it
+(Onderdonk's equation, the one behind fusing-current tables). The rail fails when the copper would
+melt (1083 °C) before the fault is cleared, or passes `fault_max_C` if you set one. Copper that holds
+but passes 260 °C gets a note, because the solder and the laminate do not survive that.
+
+```
+| Rail | ... | After the fault | Result |
+| 3V3: regulator to the module, transmit burst | ... | 203 °C | ok |
+```
+
+With no heat leaving, this is the worst case: a real track sheds heat into the board and its
+neighbours, the more so the longer the fault. Over tens of milliseconds the difference is small; over
+seconds a track survives a good deal more than this says. The copper is taken at `temp_C` when the
+fault starts.
+
+### What does the copper add to a current-sense reading?
+
+A sense resistor reads true only if each sense line leaves from the resistor's own pad. Where a line
+joins the power copper some way off, the drop in the copper between that point and the pad is
+measured as well, and the current reads high.
+
+```toml
+[[sense]]
+name = "Charge current: R1"
+resistor = "R1"
+mOhm = 5
+current_A = 10
+from = ["P1:1"]              # where the current comes from, on the net of one pad of the resistor
+to = ["J1:1"]                # where it goes, on the net of the other
+taps = ["U1:1", "U1:2"]      # the pads the two sense lines end on
+max_error_pct = 1            # optional limit
+```
+
+```
+| Sense | Resistor | I (A) | Its own drop (mV) | Copper adds (mV) | Error (%) | Reads as (mΩ) | Result |
+|---|---|---|---|---|---|---|---|
+| Charge current: R1 | R1, 5 mΩ | 10 | 50.00 | 6.415 | +12.8 | 5.642 | OVER LIMIT: the copper adds 12.8 % to the reading, limit 1 |
+```
+
+Each side of the resistor is solved as a rail. A sense line carries no current, so the pad it ends on
+sits at the voltage of the place where it joins the power copper, and the record shows how much of
+each side's copper lies inside the measurement, with a drawing of each side. Where a filter resistor
+sits in a sense line, name its pad on the power net as the tap. For a ground-referred amplifier, the
+second tap is the amplifier's ground pin.
+
+Two cases come out as zero: a tap that leaves from the resistor's own pad, and a four-terminal
+resistor whose sense pads are on nets of their own. The pads of the resistor are each taken at one
+voltage, so where on a pad a tap leaves, which matters for resistors of a milliohm or two, is not
+modelled.
+
 ### What is modelled, and what isn't
 
 - **The net's copper on every layer**: tracks, arcs, filled pours, pads and copper graphics, joined
@@ -298,6 +365,9 @@ All at 20 °C on 35 µm copper, 1 A:
 | One 0.3 mm via between two 24 mm squares of pour fed at their edges | 2.07 mΩ (barrel 1.37, spreading 0.35 a side) | 2.07, 2.06, 2.07 mΩ on a 0.5, 0.25, 0.125 mm grid |
 | The same with a 0.2 mm and a 0.5 mm hole | 2.75, 1.46 mΩ | 2.75, 1.47 mΩ |
 
+| A sense line that joins a 3 mm track 3.9 mm before the resistor's pad, 10 A | 6.40 mV inside the tap | 6.42 mV |
+| 50 A for 10 ms through 1 mm of track, from 20 °C | 144 °C (Onderdonk) | 153 °C at the track's end, where the current crowds into the pad |
+
 These run as tests. The slot case shows the limit described above: on the 0.25 mm grid the slot ends
 inside a cell and the result is 6 % low.
 
@@ -328,7 +398,8 @@ tag-board.physics/
     inputs/          the sidecar file and the FastHenry input of each loop
   rails/
     report.html  report.md  summary.json
-    rail1_3V3__regulator_to_the_module_and_the_sensor.png      one drawing per rail
+    rail1_3V3__regulator_to_the_module_and_the_sensor.png      one drawing per rail,
+                                                               and two per sense resistor
     inputs/          the sidecar file
 ```
 
@@ -396,7 +467,7 @@ only when a key changes meaning or goes away.
 | `--drc FILE` | `selftest`, `all`: KiCad's DRC report, to tell unrouted nets from reader gaps |
 | `--out DIR`, `--json FILE`, `-c FILE` | `status` takes these three too |
 | `--loop TEXT` | `loops`, `all`: only loops whose name contains TEXT (repeatable) |
-| `--rail TEXT` | `rails`, `all`: only rails whose name contains TEXT (repeatable) |
+| `--rail TEXT` | `rails`, `all`: only rails and sense taps whose name contains TEXT (repeatable) |
 | `--keep DIR` | `loops`, `all`: keep each loop's FastHenry input in DIR |
 | `--fasthenry PATH` | `loops`, `all`: the solver binary |
 | `--jobs N` | `loops`, `all`: loops solved at once (default 2) |
@@ -404,8 +475,8 @@ only when a key changes meaning or goes away.
 A run narrowed with `--loop` or `--rail` prints its result and leaves the board's study record as it
 is, so that record always covers every loop and rail; with `--out DIR` the part is written there.
 
-Exit code 0: every check passed. 1: a net is split, a loop or a rail is open or over its limit, or for
-`status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
+Exit code 0: every check passed. 1: a net is split, a loop, a rail or a sense tap is open or over its
+limit, or for `status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
 be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard

@@ -79,6 +79,31 @@ write a rail on the ground net: `from` the pad the current returns by, `to` the 
 Limits: `max_drop_mV`, `max_mOhm` (one current only), `max_A_mm2`, `max_via_A`. As with loops, measure
 first, then set the limit a little above what a good layout gives.
 
+**A fault.** Add `fault_A` (what a short would draw) and `fault_ms` (how long the fuse or the
+protection takes to stop it; take it from the part's time-current curve at that current) to a rail,
+and `fault_at = "REF:PAD"` if the short is not at `to`. The rail then fails if its hardest-worked
+copper or via would melt in that time with no heat leaving it, or pass `fault_max_C` if set. This is
+the worst case, and over seconds it is a pessimistic one.
+
+**A sense resistor.** A `[[sense]]` table reports what the copper adds to a current-sense reading:
+
+```toml
+[[sense]]
+name = "Charge current: R1"
+resistor = "R1"
+mOhm = 5
+current_A = 10
+from = ["P1:1"]              # where the current comes from
+to = ["J1:1"]                # where it goes
+taps = ["U1:1", "U1:2"]      # the pads the sense lines end on, one on each side
+max_error_pct = 1
+```
+
+`from` and `to` are on the two nets of the resistor. A tap is the pad a sense line ends on, on the
+same net as the resistor's pad: the amplifier's input pin, the power-net pad of a filter resistor in
+the line, or the amplifier's ground pin when it measures against ground. To fix an error, move the
+place where the sense line joins the power copper onto the resistor's pad.
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -93,6 +118,8 @@ key changes meaning or goes away.
 | `selftest.notes[]` | what the reader did not read |
 | `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `max_nH`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
+| `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
+| `senses[]` | per sense table: `name`, `status`, `resistor`, `mOhm`, `current_A`, `ideal_mV` (the resistor's own drop), `error_mV` (what the copper adds), `error_pct`, `reads_as_mOhm`, `max_error_pct`, `over[]`, `notes[]`, and `sides[]` (`net`, `tap`, `error_mV`, `path_mOhm`, `rail`: that side solved as a rail, `plot`) |
 | `loops_since`, `rails_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop or rail `change` (`same`, `moved`, `new`) with `was_L_nH` or `was_drop_mV`, and `was_status` |
 
 `report.md` is the same record as text. Each loop has a PNG that shows the copper the model used, and
@@ -110,7 +137,9 @@ Vias are solid bars.
 A rail's drop is the copper's share as well: connectors, wires, solder and the parts in the path come
 on top. It is the DC answer at one copper temperature (`temp_C`, 25 °C unless set; copper gains 0.39 %
 per kelvin), with no heating of the copper by its own current. Current density is not temperature.
-Pads named in a rail are each held at one voltage; every other pad is plain copper.
+Pads named in a rail are each held at one voltage; every other pad is plain copper. That includes the
+pads of a sense resistor, so a sense error is the copper outside the pads only. A fault result assumes
+no heat leaves the copper.
 
 No result here has been checked on a bench for your board: compare layouts of the same loop or rail
 with it, and treat the absolute value as an estimate.
@@ -124,5 +153,5 @@ with it, and treat the absolute value as an estimate.
 
 ## Exit codes
 
-0: every check passed. 1: a net is split, a loop or a rail is open or over its limit, or (`status`) a
-record is missing, failing or out of date. 2: the board, the sidecar file or the solver couldn't be used.
+0: every check passed. 1: a net is split, a loop, a rail or a sense tap is open or over its limit, or
+(`status`) a record is missing, failing or out of date. 2: the board, the sidecar file or the solver couldn't be used.

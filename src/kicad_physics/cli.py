@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import loop, rail, selftest
+from .checks import loop, rail, selftest, sense
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -139,18 +139,24 @@ def do_loops(run):
 
 
 def do_rails(run):
-    rails = run.cfg.get("rail", [])
+    """The rails and the sense taps: both are DC solves of the copper, and they share a record."""
+    rails, taps = run.cfg.get("rail", []), run.cfg.get("sense", [])
     only = getattr(run.a, "rail", None)
     if only:
         rails = [r for r in rails if any(t.lower() in str(r.get("name", "")).lower() for t in only)]
-    if not rails:
-        raise UsageError(f"{run.cpath} lists no rails" + (" matching --rail" if only else ""))
+        taps = [r for r in taps if any(t.lower() in str(r.get("name", "")).lower() for t in only)]
+    if not rails and not taps:
+        raise UsageError(f"{run.cpath} lists no rails or sense taps" + (" matching --rail" if only else ""))
     if not run.board.fills:
         print("note: the board has no filled pours saved in it; only tracks and vias are modelled", file=sys.stderr)
     solved = [rail.run(run.board, r, run.cfg, run.copper) for r in rails]
-    results = [r for r, _ in solved]
-    print(rail.table(results))
-    for r in results:
+    senses = [sense.run(run.board, r, run.cfg, run.copper) for r in taps]
+    results, sensed = [r for r, _ in solved], [r for r, _ in senses]
+    if results:
+        print(rail.table(results))
+    if sensed:
+        print(("\n" if results else "") + sense.table(sensed))
+    for r in results + sensed:
         for note in r.get("notes", []):
             print(f"note: {r['name']}: {note}", file=sys.stderr)
     moved = rail.since(run.previous("rails"), results, run.prov["board"]["sha256"])
@@ -159,8 +165,8 @@ def do_rails(run):
             moved["removed"] = []                     # the ones left out of this run are not gone
         print("\n" + "\n".join(rail.since_lines(moved, results)))
     folder = run.folder("rails", part=bool(only))
-    page = rail.write_record(folder, run.board, run.copper, run.cpath, solved, run.prov, moved) if folder else None
-    return results, moved, page
+    page = rail.write_record(folder, run.board, run.copper, run.cpath, solved, run.prov, moved, senses) if folder else None
+    return results, sensed, moved, page
 
 
 def cmd_selftest(a, argv):
@@ -183,9 +189,11 @@ def cmd_loops(a, argv):
 
 def cmd_rails(a, argv):
     run = Run(a, argv, need_sidecar=True)
-    results, moved, page = do_rails(run)
-    ok = all(r["status"] == "ok" for r in results)
+    results, sensed, moved, page = do_rails(run)
+    ok = all(r["status"] == "ok" for r in results + sensed)
     summary = dict(run.prov, check="rails", solver=rail.SOLVER, status="ok" if ok else "fail", rails=results)
+    if sensed:
+        summary["senses"] = sensed
     if moved is not None:
         summary["rails_since"] = moved
     run.done(summary, [("rails", page)])
@@ -208,16 +216,19 @@ def cmd_all(a, argv):
         pages.append(("loops", page))
     else:
         print("note: no [[loop]] tables in the sidecar file, so the loop check has nothing to do", file=sys.stderr)
-    if run.cfg.get("rail"):
+    if run.cfg.get("rail") or run.cfg.get("sense"):
         print()
-        results, moved, page = do_rails(run)
+        results, sensed, moved, page = do_rails(run)
         summary["rails"] = results
+        if sensed:
+            summary["senses"] = sensed
         if moved is not None:
             summary["rails_since"] = moved
-        ok = ok and all(r["status"] == "ok" for r in results)
+        ok = ok and all(r["status"] == "ok" for r in results + sensed)
         pages.append(("rails", page))
     else:
-        print("note: no [[rail]] tables in the sidecar file, so the rail check has nothing to do", file=sys.stderr)
+        print("note: no [[rail]] or [[sense]] tables in the sidecar file, so the rail check has nothing to do",
+              file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -233,7 +244,7 @@ def cmd_status(a, argv):
     cfg = tomllib.loads(cpath.read_text(encoding="utf-8")) if cpath else {}
     bsha, csha = report.sha256(bpath), report.sha256(cpath) if cpath else None
     rows, ok, out = [], True, {}
-    for check in ["selftest"] + (["loops"] if cfg.get("loop") else []) + (["rails"] if cfg.get("rail") else []):
+    for check in ["selftest"] + (["loops"] if cfg.get("loop") else []) + (["rails"] if cfg.get("rail") or cfg.get("sense") else []):
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
             rows.append(f"| {check} | – | – | NO RECORD |")
