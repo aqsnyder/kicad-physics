@@ -1,7 +1,8 @@
 """kicad-physics: physics checks on a KiCad board, read straight from the .kicad_pcb.
 
     kicad-physics selftest board.kicad_pcb     does the reader see every net as one piece of copper?
-    kicad-physics loops board.kicad_pcb        loop inductance of the loops named in board.physics.toml
+    kicad-physics loops board.kicad_pcb        loop inductance of the loops named in board.physics.toml,
+                                               and the coupling between two of them
     kicad-physics rails board.kicad_pcb        DC drop, heat, current density and via current of its rails
     kicad-physics thermal board.kicad_pcb      how hot the board and its parts get, for each case of heat
     kicad-physics returns board.kicad_pcb      where a track's return current cannot follow it in the plane
@@ -17,8 +18,8 @@ Each check prints a Markdown table and writes a study record (report, plots, num
 <board>.physics/<check>/ beside the board, or under --out DIR. Where a record is already there, the check
 also says what has changed since it.
 
-Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail, a heat case or a line
-is open, in error or over a limit; more return-path findings than allowed; copper too close for its
+Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a coupling, a rail, a heat case
+or a line is open, in error or over a limit; more return-path findings than allowed; copper too close for its
 voltage; copper in a keep-out), or for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a
 solver couldn't be used.
 """
@@ -30,9 +31,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import clearance, impedance, keepout, loop, rail, returns, selftest, sense, thermal
+from .checks import clearance, coupling, impedance, keepout, loop, rail, returns, selftest, sense, thermal
 from .geometry import Copper
-from .solvers import fasthenry
+from .solvers import fasthenry, peec
 
 PROG = "kicad-physics"
 
@@ -117,31 +118,53 @@ def do_selftest(run):
 
 
 def do_loops(run):
+    """The loops and the couplings between them: both are FastHenry solves, and they share a record."""
     a, b, cfg = run.a, run.board, run.cfg
-    loops = cfg.get("loop", [])
+    loops, pairs = cfg.get("loop", []), cfg.get("coupling", [])
     only = getattr(a, "loop", None)
     if only:
-        loops = [l for l in loops if any(t.lower() in l.get("name", "").lower() for t in only)]
+        loops = [l for l in loops if any(t.lower() in str(l.get("name", "")).lower() for t in only)]
+        names = {l.get("name", l.get("port")) for l in loops}
+        pairs = [c for c in pairs if c.get("from") in names and c.get("to") in names]   # both of its loops
     if not loops:
         raise UsageError(f"{run.cpath} lists no loops" + (" matching --loop" if only else ""))
     binary = fasthenry.find_binary(getattr(a, "fasthenry", None))
+    check = getattr(a, "cross_check", False)
+    if check and peec.version() is None:
+        raise UsageError("--cross-check needs PyPEEC: `pip install pypeec` (the solver alone: "
+                         "`pip install --no-deps pypeec scilogger scisave joblib`)")
     if not b.fills:
         print("note: the board has no filled pours saved in it; only tracks and vias are modelled", file=sys.stderr)
     prepared = [loop.prepare(b, lp, cfg, run.copper) for lp in loops]
+    coupled = [coupling.prepare(b, cp, cfg, run.copper) for cp in pairs]
     keep = getattr(a, "keep", None)
     with ThreadPoolExecutor(max(1, getattr(a, "jobs", 2))) as ex:      # the solver runs are what take the time
-        results = list(ex.map(lambda rm: loop.solve(*rm, binary=binary, keep=keep), prepared))
+        done = [ex.submit(loop.solve, *rm, binary=binary, keep=keep, widen=rm[0].pop("widen")) for rm in prepared]
+        done += [ex.submit(coupling.solve, *rm, binary=binary, keep=keep) for rm in coupled]
+        solved = [f.result() for f in done]
+        if check:                                     # the same loops again, by the other solver
+            voxel = [lp.get("voxel_mm", cfg.get("voxel_mm")) for lp in loops]
+            list(ex.map(lambda k: loop.cross_check(b, solved[k], prepared[k][1], run.copper, voxel[k]),
+                        range(len(prepared))))
+    results, couplings = solved[:len(prepared)], solved[len(prepared):]
     print(loop.table(results))
-    moved = loop.since(run.previous("loops"), results, run.prov["board"]["sha256"])
+    if couplings:
+        print("\nCoupling between loops:\n\n" + coupling.table(couplings))
+    prev = run.previous("loops")
+    moved = loop.since(prev, results, run.prov["board"]["sha256"])
     if moved is not None:
+        moved.update(coupling.since(prev, couplings))
         if only:
-            moved["removed"] = []                     # the ones left out of this run are not gone
-        print("\n" + "\n".join(loop.since_lines(moved, results)))
+            moved["removed"] = moved["couplings_removed"] = []     # the ones left out of this run are not gone
+        print("\n" + "\n".join(loop.since_lines(moved, results, couplings)))
     note = (f"FastHenry (binary SHA-256 `{report.sha256(binary)[:16]}…`; `kicad-physics fasthenry` builds it from "
             f"{fasthenry.REPO} at commit {fasthenry.REV})")
+    if check:
+        note += f", checked with PyPEEC {peec.version()}"
     folder = run.folder("loops", part=bool(only))
-    page = loop.write_record(folder, b, run.copper, run.cpath, prepared, run.prov, note, moved) if folder else None
-    return results, note, moved, page
+    page = loop.write_record(folder, b, run.copper, run.cpath, prepared, run.prov, note, moved,
+                             coupled) if folder else None
+    return results, couplings, note, moved, page
 
 
 def do_rails(run):
@@ -275,9 +298,11 @@ def cmd_selftest(a, argv):
 
 def cmd_loops(a, argv):
     run = Run(a, argv, need_sidecar=True)
-    results, note, moved, page = do_loops(run)
-    ok = all(r["status"] == "ok" for r in results)
+    results, couplings, note, moved, page = do_loops(run)
+    ok = all(r["status"] == "ok" for r in results + couplings)
     summary = dict(run.prov, check="loops", solver=note, status="ok" if ok else "fail", loops=results)
+    if couplings:
+        summary["couplings"] = couplings
     if moved is not None:
         summary["loops_since"] = moved
     run.done(summary, [("loops", page)])
@@ -361,11 +386,13 @@ def cmd_all(a, argv):
     pages = [("selftest", page)]
     if run.cfg.get("loop"):
         print()
-        results, note, moved, page = do_loops(run)
+        results, couplings, note, moved, page = do_loops(run)
         summary.update(solver=note, loops=results)
+        if couplings:
+            summary["couplings"] = couplings
         if moved is not None:
             summary["loops_since"] = moved
-        ok = ok and all(r["status"] == "ok" for r in results)
+        ok = ok and all(r["status"] == "ok" for r in results + couplings)
         pages.append(("loops", page))
     else:
         print("note: no [[loop]] tables in the sidecar file, so the loop check has nothing to do", file=sys.stderr)
@@ -515,6 +542,9 @@ def parser():
         p.add_argument("--keep", metavar="DIR", help="keep each loop's FastHenry input in DIR")
         p.add_argument("--fasthenry", help="path to the fasthenry binary (or set FASTHENRY, or put it on PATH)")
         p.add_argument("--jobs", type=int, default=2, help="loops solved at once (default 2)")
+        p.add_argument("--cross-check", action="store_true",
+                       help="solve each loop again with PyPEEC, on voxels of the copper, and say how far apart the "
+                            "two solvers are (needs `pip install pypeec`)")
 
     def rail_option(p):
         p.add_argument("--rail", action="append", help="only rails whose name contains this text (repeatable)")
@@ -534,7 +564,8 @@ def parser():
                      "Check the reader against the board: on a routed board every net's pads are joined by copper. "
                      "A net the reader sees in pieces is unrouted, or the reader has missed copper.", cmd_selftest))
     loop_options(check("loops", "loop inductance of the switching loops, solved with FastHenry",
-                       "Loop inductance of each loop in the sidecar file's [[loop]] tables.", cmd_loops))
+                       "Loop inductance of each loop in the sidecar file's [[loop]] tables, and the coupling "
+                       "between the two loops of each [[coupling]] table.", cmd_loops))
     rail_option(check("rails", "DC drop, heat, current density and via current of the rails",
                       "Solve each rail in the sidecar file's [[rail]] tables at DC: the drop at each load, the "
                       "resistance, the heat in the copper, the current density and the current in each via.",

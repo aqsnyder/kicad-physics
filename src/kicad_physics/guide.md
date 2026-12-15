@@ -31,6 +31,11 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
   closes the loop. `neck(s) ... bridged with a single bar` and `connection(s) to a pour ... modelled as
   a single bar` mean the number rests on an approximation there. Set a smaller `mesh` for that loop
   and run it again; if the inductance moves by more than a few percent, keep the smaller mesh.
+  Every loop is also solved again in a box further out (`margin_check`), because a box that cuts off
+  the return current spreading in a pour raises the inductance. Where it moves by more than 5 %, the
+  wider box is kept and checked in turn, and the note `the box was taken out from A to B mm` names
+  the `margin` to write on the loop so later runs, and the couplings that use it, start there.
+  `still moves` means it never settled: set a larger `margin` yourself.
 - **Read the notes on each rail.** Every rail is solved twice, on its grid and on one twice as
   coarse, and `mesh_check.moved_pct` says how far the drop moved. A note `the drop moves N % between
   ...` means the copper has detail the grid does not settle (a neck, the end of a slot, a short narrow
@@ -75,6 +80,33 @@ flat on the board and the part that stands between the layers. To shrink the fir
 together; to shrink the second, bring the return closer under the track (a nearer plane, a via
 beside the pad). Report the field as a ranking of the loops and as what a change is worth (half the
 area is 6 dB), never as what the board will measure: cables and ringing are not in it.
+
+## Coupling two loops
+
+To ask how much of a switching edge reaches a sensitive input, name the input as a `[[loop]]` too
+(port: the input's two pins, or the part across them; path: the parts that close it, such as the
+resistor or capacitor at the input), then add a `[[coupling]]` table with `from` (the switching loop's
+name) and `to` (the input loop's name). Its result is `M_nH` (the mutual inductance), `k`,
+`shared_mOhm` (copper both loops' currents go through) and, when the `from` loop gives `current_A`
+and `edge_ns`, `switching.victim_mV`: M × I / edge plus I × shared R, the most the edge puts across
+the input while it lasts. `max_mV` and `max_nH` are limits on it.
+
+Compare it with the signal at that input, not with zero: a few mV of spike lasting nanoseconds means
+little to a slow amplifier that filters it, and a lot to a comparator or a fast ADC. To shrink it,
+move the loops apart, shrink either loop, or give the input its own return so they share no copper;
+the study record's figure shows both loops and the nets they share. A coupling runs with `loops` and
+`all`; `--loop TEXT` keeps it only when both its loops are in the run.
+
+## Checking a loop with a second solver
+
+`kicad-physics loops --cross-check` solves each loop again with PyPEEC, a voxel solver that shares
+nothing with FastHenry but the board reader (`pip install pypeec`, or `pip install
+"kicad-physics[peec]"`). Its answer is `cross_check.L_nH` with `apart_pct`, the difference from
+FastHenry; a note fires above 10 %. On the textbook boards the two agree within about 1 %. Use it
+on a loop whose number a decision rests on, or one whose notes name an approximation: two methods
+that agree are worth more than one. It is slow: the voxels are `voxel_mm` on a side (0.1 by
+default; set it per loop or for the file), and a loop over a large pour can take minutes and a few
+GB. A coarser voxel is quicker; a track narrower than about three voxels is not resolved.
 
 ## Naming a rail
 
@@ -242,7 +274,7 @@ key changes meaning or goes away.
 | `sidecar.sha256` | the sidecar file it was made from |
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
 | `selftest.notes[]` | what the reader did not read |
-| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
+| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `margin_check` (`margin_mm`, `L_nH`, `moved_pct`: the solve in the wider box), `cross_check` with `--cross-check` (`solver`, `L_nH`, `R_mOhm`, `apart_pct`, `voxel_mm`, `voxels`, `grid`, `notes[]`, or `error`), `plot`, `model` |
 | `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V`, and with `edge_ns` and `switch_kHz` what the loop radiates by itself at 3 m: `field_dBuV_m`, `field_uV_m` (rms, the most any harmonic radiates) and `field_from_MHz` (where that level is reached) |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
@@ -256,6 +288,8 @@ key changes meaning or goes away.
 | `keepouts[]` | per keep-out: `name`, `status` (`ok`, `over`, `error` with `detail`), `what` (the area in words), `around`, `box` (`x0`, `y0`, `x1`, `y1`), `area_mm2`, `copper_mm2` (inside, summed over the layers), `max_mm2`, `allowed` (`nets`, `parts`), `layers[]` (`layer`, `copper_mm2`, `copper[]`: `net`, `mm2`, `what`, the most copper first; `nearest_mm`: on a clear layer, how far outside the area its nearest copper is, when within 20 mm), `notes[]`, `plot` |
 | `keepouts_since` | per keep-out `change` (`same`, `moved`, `new`) with `was_copper_mm2` and `was_status` |
 | `clearance_since` | `new[]` and `gone[]`: places too close now and not in the record before, and the other way round, by `a`, `b`, `layer` and `rule` |
+| `couplings[]` | per coupling: `name`, `from`, `to`, `status` (`ok`, `over`, `open`, `error` with `detail`), `freq_Hz`, `M_nH`, `k`, `shared_mOhm`, `L_from_nH` and `L_to_nH` (each loop closed through its port's part, in the model of the two), `max_nH`, `max_mV`, `switching` (`current_A`, `edge_ns` of the `from` loop, `edge_mV`: M × dI/dt, `shared_mV`: I × shared R, `victim_mV`: the two added), `over[]`, `notes[]`, `filaments`, `nets`, `mesh_mm`, `plot`, `model` |
+| `loops_since.couplings[]`, `loops_since.couplings_removed` | per coupling `change` (`same`, `moved`: M moved by more than 2 % or the result changed, `new`) with `was_M_nH` and `was_status`; the couplings in the earlier record and not in the sidecar file now |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
 `report.md` is the same record as text. Each loop has a PNG that shows the copper the model used,
@@ -270,7 +304,9 @@ capacitor inductance come on top. There is no dielectric, so no capacitance and 
 on nets outside the loop is not there, and neither are eddy currents in pours beyond the meshed box.
 Vias are solid bars. The field a loop radiates is the loop's own, as a small loop carrying a
 trapezoid of current: cables, ringing, and the planes and cans that shield it are not in it, so it
-ranks the loops and does not predict a measurement.
+ranks the loops and does not predict a measurement. A coupling is magnetic and through shared copper
+only: with no dielectric there is no coupling through capacitance, and the victim's input is taken as
+open, drawing no current.
 
 A rail's drop is the copper's share as well: connectors, wires, solder and the parts in the path come
 on top. It is the DC answer at one copper temperature (`temp_C`, 25 °C unless set; copper gains 0.39 %
@@ -315,7 +351,7 @@ with it, and treat the absolute value as an estimate.
 
 ## Exit codes
 
-0: every check passed. 1: a net is split, or a loop, a rail, a sense tap, a heat case or a line is
+0: every check passed. 1: a net is split, or a loop, a coupling, a rail, a sense tap, a heat case or a line is
 open, in error or over its limit, or the return-path screen lists more than `max_listed`, or copper
 is closer than its voltage allows, or a keep-out has copper in it, or (`status`) a record is
 missing, failing or out of date. 2: the board, the sidecar file or the solver

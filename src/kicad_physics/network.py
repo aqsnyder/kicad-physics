@@ -81,6 +81,7 @@ class Network:
 
     def __init__(self, board, box, mesh, sheet=False, terminals=()):
         self.b, self.box, self.mesh, self.sheet = board, box, mesh, sheet
+        self.region = box if hasattr(box, "geom_type") else shapely.box(*box)   # where the pours are meshed
         self.terminals = {id(p) for p in terminals}
         self.nodes = {}             # key -> index
         self.keys = []              # index -> (net, layer, x, y)
@@ -147,7 +148,8 @@ class Network:
 
 def build(board, copper, nets, box, mesh, sheet=False, terminals=()):
     """The network of `nets`. Tracks, vias and pads are taken board-wide; pours are meshed inside
-    `box` (x0, y0, x1, y1) on a grid of `mesh` mm, because the grid is what costs solve time.
+    `box` (x0, y0, x1, y1, or any shapely area) on a grid of `mesh` mm, because the grid is what costs
+    solve time.
 
     With `sheet`, the network is made for a resistance solve instead (see _sheet and _Cells): on each
     layer the tracks, the pours and the pads and via lands on them are one sheet of copper, cut into
@@ -226,7 +228,7 @@ def _layer(n, lc, net, layer):
     pieces = []
     union = lc.union()
     if not union.is_empty:
-        pieces = [g for g in _polygons(union.intersection(shapely.box(*n.box))) if g.area > 1e-6]
+        pieces = [g for g in _polygons(union.intersection(n.region)) if g.area > 1e-6]
     parr = np.array(pieces + [None], dtype=object)[:-1]
     on_piece = touching(parr, np.zeros(len(pieces)), lc.skel, lc.r) if pieces and len(lc.items) else []
     for pi, k in on_piece:

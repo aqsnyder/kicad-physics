@@ -405,3 +405,44 @@ def antenna_corner(notch=True, feed=True):
     if feed:
         items += [track("ANT_FEED", 134, 103, 134, 110, 0.3), track("ANT_FEED", 134, 110, 126, 110, 0.3)]
     return items
+
+
+def two_loops(gap=5.0, a=20.0, b=10.0, w=0.3, second=("C", "D")):
+    """Two track rectangles a x b side by side, `gap` mm apart from centre line to centre line in y. The
+    first is rectangle_loop (P1 the port, J1 a short, nets A and B), the second the same shape below it
+    with P2 and J2 on the nets in `second`."""
+    x0, y0 = 100.0, 100.0
+    items = []
+    for k, (p, j, (na, nb)) in enumerate((("P1", "J1", ("A", "B")), ("P2", "J2", second))):
+        y = y0 + k * (b + gap)
+        items += [part(p, x0 + a / 2, y + b, [("1", -0.5, 0, na), ("2", 0.5, 0, nb)]),
+                  part(j, x0 + a / 2, y, [("1", -0.5, 0, na), ("2", 0.5, 0, nb)]),
+                  track(na, x0 + a / 2 - 0.5, y + b, x0, y + b, w), track(na, x0, y + b, x0, y, w),
+                  track(na, x0, y, x0 + a / 2 - 0.5, y, w),
+                  track(nb, x0 + a / 2 + 0.5, y + b, x0 + a, y + b, w), track(nb, x0 + a, y + b, x0 + a, y, w),
+                  track(nb, x0 + a, y, x0 + a / 2 + 0.5, y, w)]
+    return pcb(*items)
+
+
+def shared_return(w=0.3):
+    """Two loops that share 10 mm of their return. One GND track runs along y = 110 from x = 100 to 130.
+    Loop 1: P1 (A to GND) at x = 100, J1 (A to GND) at x = 120, its A track along y = 100. Loop 2: J2 (C to
+    GND) at x = 110, P2 (C to GND) at x = 130, its C track along y = 104. GND from x = 110 to 120 is in both."""
+    return pcb(
+        part("P1", 100, 105, [("1", 0, -5, "A"), ("2", 0, 5, "GND")]),
+        part("J1", 120, 105, [("1", 0, -5, "A"), ("2", 0, 5, "GND")]),
+        part("J2", 110, 107, [("1", 0, -3, "C"), ("2", 0, 3, "GND")]),
+        part("P2", 130, 107, [("1", 0, -3, "C"), ("2", 0, 3, "GND")]),
+        track("A", 100, 100, 120, 100, w), track("C", 110, 104, 130, 104, w), track("GND", 100, 110, 130, 110, w))
+
+
+def track_out_and_back(reach=15.0, w=0.3):
+    """A loop whose track runs far from its parts: P1 and J1 sit 4 mm apart, and the track between them
+    goes `reach` mm out and back, over a GND pour on the bottom that P1 and J1 reach through a via each."""
+    x0, y0 = 100.0, 100.0
+    return pcb(part("P1", x0, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+               part("J1", x0 + 4, y0, [("1", 0, 0, "SIG"), ("2", 0, 1.0, "GND")]),
+               track("SIG", x0, y0, x0, y0 - reach, w), track("SIG", x0, y0 - reach, x0 + 4, y0 - reach, w),
+               track("SIG", x0 + 4, y0 - reach, x0 + 4, y0, w),
+               via("GND", x0, y0 + 1.0), via("GND", x0 + 4, y0 + 1.0),
+               pour("GND", "B.Cu", x0 - 10, y0 - reach - 6, x0 + 14, y0 + 6))

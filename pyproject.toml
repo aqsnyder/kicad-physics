@@ -15,6 +15,7 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "shapely>=2.0", "matplotlib>=3.7"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+peec = ["pypeec>=5.8"]
 
 [project.scripts]
 kicad-physics = "kicad_physics.cli:main"

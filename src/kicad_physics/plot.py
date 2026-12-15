@@ -64,7 +64,8 @@ def _solid(lc):
 
 def _panels(n, aspect, head=1.0, foot=0.85, ncol=None):
     """A figure with n equal panels, each `aspect` (height over width) in shape: `ncol` across, or up to
-    four across and in rows of even length beyond that. Returns (figure, [axes], inches from the top edge
+    four across and in rows of even length beyond that. `head` and `foot` are inches, or functions of the
+    figure's width in inches. Returns (figure, [axes], inches from the top edge
     -> figure fraction, the left margin as a figure fraction, the number of columns)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -74,6 +75,7 @@ def _panels(n, aspect, head=1.0, foot=0.85, ncol=None):
     aw = min(3.9, (14.2 - left - right - (ncol - 1) * gap_w) / ncol)
     ah = min(7.5, max(1.8, aw * aspect))
     width = left + ncol * aw + (ncol - 1) * gap_w + right
+    head, foot = (f(width) if callable(f) else f for f in (head, foot))     # what the figure's width leaves room for
     height = head + nrow * (title + ah) + (nrow - 1) * gap_h + foot
     fig = Figure(figsize=(width, height), dpi=150, facecolor=SURFACE)
     FigureCanvasAgg(fig)
@@ -99,18 +101,52 @@ def _frame(ax, title, ylabel=False):
         ax.set_ylabel("mm", fontsize=8, color=INK2)
 
 
+def _em(size):
+    """About the width of a character of DejaVu Sans at `size` points, in inches, erring wide."""
+    return 0.55 * size / 72
+
+
+def _lines(parts, room, size):
+    """`parts` joined with wide gaps into as few lines as fit `room` inches at `size` points."""
+    per, out, cur = room / _em(size), [], ""
+    for part in parts:
+        nxt = f"{cur}     {part}" if cur else part
+        if cur and len(nxt) > per:
+            out.append(cur)
+            cur = part
+        else:
+            cur = nxt
+    return out + [cur]
+
+
+def _legend_cols(keys, room, size=8.5, most=4):
+    """How many columns of `keys` fit across `room` inches."""
+    longest = max(len(k.get_label()) for k in keys) * _em(size) + 0.55     # the handle and the gap after it
+    return max(1, min(most, len(keys), int(room // longest)))
+
+
 @_styled
 def loop(board, copper, model, result, path):
-    """Draw one solved loop on the board, a panel per copper layer, and save it as a PNG."""
+    """Draw one solved loop on the board, a panel per copper layer, and save it as a PNG. A model of two
+    loops (a coupling) is drawn with each loop's own nets in a hue of their own and the nets they share
+    in a third."""
     from matplotlib import patheffects
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch, Rectangle
 
     x0, y0, x1, y1 = model.region
     pad = 0.06 * max(x1 - x0, y1 - y0)
-    box = shapely.box(x0, y0, x1, y1)
+    boxes = model.boxes or [model.region]
+    box = shapely.union_all([shapely.box(*b) for b in boxes])
     view = shapely.box(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
-    colour = {net: NET_COLOURS[i] if i < len(NET_COLOURS) else OTHER_NETS for i, net in enumerate(model.nets)}
+    pair = len(model.ports) > 1
+    if pair:                                      # two loops: a hue for each loop's own nets, a third for both
+        cut = model.ports[1]
+        sets = [{p.net for pr in model.pads[:cut] for p in pr}, {p.net for pr in model.pads[cut:] for p in pr}]
+        colour = {net: NET_COLOURS[2] if net in sets[0] and net in sets[1] else NET_COLOURS[0 if net in sets[0] else 1]
+                  for net in model.nets}
+    else:
+        colour = {net: NET_COLOURS[i] if i < len(NET_COLOURS) else OTHER_NETS for i, net in enumerate(model.nets)}
 
     # ---- what there is to draw on each layer: the pours as meshed (inside the box), and the rest
     layers = []
@@ -127,9 +163,55 @@ def loop(board, copper, model, result, path):
         if drawn and carries:                         # a layer with only via barrels through it is left out
             layers.append((layer, drawn))
 
+    # ---- the result over the panels and the legend under them, first, so the figure can make room
+    if pair:
+        parts = [f"M = {result['M_nH']:g} nH at {result['freq_Hz'] / 1e6:g} MHz"]
+        if result.get("k") is not None:
+            parts.append(f"k = {result['k']:g}")
+        parts.append(f"shared R = {result['shared_mOhm']:g} mΩ")
+        at = result.get("switching", {}).get("victim_mV")
+        if at is not None:
+            parts.append(f"{at:g} mV at the victim")
+        units = (("max_nH", "nH"), ("max_mV", "mV"))
+    else:
+        parts = [f"L = {result['L_nH']:.1f} nH at {result['freq_Hz'] / 1e6:g} MHz", f"R = {result['R_mOhm']:.0f} mΩ"]
+        shoot = result.get("switching", {}).get("overshoot_V")
+        if shoot is not None:
+            parts.append(f"overshoot {shoot:.1f} V")
+        units = (("max_nH", "nH"), ("max_overshoot_V", "V"))
+    limits = [f"{float(result[k]):g} {unit}" for k, unit in units if result.get(k) is not None]
+    parts.append("limit " + ", ".join(limits) if limits else "no limit set")
+    badge = "✓ within limit" if result["status"] == "ok" else "✗ over limit"
+
+    if pair:
+        keys = []
+        for hue, label, nets in ((NET_COLOURS[0], f"from {result['from']}", sets[0] - sets[1]),
+                                 (NET_COLOURS[1], f"to {result['to']}", sets[1] - sets[0]),
+                                 (NET_COLOURS[2], "in both", sets[0] & sets[1])):
+            if nets:
+                keys.append(Patch(facecolor=hue, label=f"{label}: " + ", ".join(sorted(nets))))
+    else:
+        keys = [Patch(facecolor=colour[net], label=net) for net in model.nets[:len(NET_COLOURS)]]
+        if len(model.nets) > len(NET_COLOURS):
+            keys.append(Patch(facecolor=OTHER_NETS, label="also in the loop: " + ", ".join(model.nets[len(NET_COLOURS):])))
+    keys += [Patch(facecolor=INK2, alpha=POUR_ALPHA, label="lighter: poured copper"),
+             Line2D([], [], color=INK, linewidth=1.6, marker="o", markersize=4.5, markeredgecolor=SURFACE,
+                    label="part, shorted pad to pad in the model"),
+             Line2D([], [], color=INK, linewidth=1.6, linestyle=(0, (2, 2)),
+                    label="port: closed by its part, opened at its second pad" if pair else "port: the loop is opened here"),
+             Line2D([], [], color=INK2, linewidth=1.2, linestyle=(0, (6, 4)), label="pours are meshed inside this box")]
+
+    def lines(width):
+        return _lines(parts + ([badge] if limits else []), width - 1.1, 10.5)
+
+    def rows(width):
+        return math.ceil(len(keys) / _legend_cols(keys, width - 0.9))
+
     outline = [pts for pts in board.edge if len(pts) >= 2]
     fig, axes, down, left, ncol = _panels(len(layers) + (1 if outline else 0),
-                                           (y1 - y0 + 2 * pad) / (x1 - x0 + 2 * pad))
+                                           (y1 - y0 + 2 * pad) / (x1 - x0 + 2 * pad),
+                                           head=lambda w: 0.72 + 0.28 * len(lines(w)),
+                                           foot=lambda w: max(0.85, 0.3 + 0.2 * rows(w)))
     halo = [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]
 
     for k, (layer, drawn) in enumerate(layers):
@@ -140,13 +222,14 @@ def loop(board, copper, model, result, path):
             _draw(ax, solid, facecolor=colour[net])
             for v in vias:
                 _draw(ax, Point(v.x, v.y).buffer(v.drill / 2, quad_segs=6), facecolor=SURFACE)
-        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, linestyle=(0, (6, 4)), linewidth=1.2,
-                               edgecolor=INK2))
+        for bx0, by0, bx1, by1 in boxes:
+            ax.add_patch(Rectangle((bx0, by0), bx1 - bx0, by1 - by0, fill=False, linestyle=(0, (6, 4)), linewidth=1.2,
+                                   edgecolor=INK2))
         for step, (pa, pc) in enumerate(model.pads):              # the parts: shorted pad to pad, but the port
             here = layer == pa.layers[0]
             ink = INK if here else AXIS
             ax.plot([pa.x, pc.x], [pa.y, pc.y], color=ink, linewidth=1.6 if here else 1.0,
-                    linestyle=(0, (2, 2)) if step == 0 else "solid", solid_capstyle="round", zorder=5)
+                    linestyle=(0, (2, 2)) if step in model.ports else "solid", solid_capstyle="round", zorder=5)
             ax.plot([pa.x, pc.x], [pa.y, pc.y], linestyle="none", marker="o", markersize=4.5 if here else 3,
                     markerfacecolor=ink, markeredgecolor=SURFACE, markeredgewidth=0.8, zorder=6)
             if here:
@@ -154,7 +237,7 @@ def loop(board, copper, model, result, path):
                 ln = math.hypot(dx, dy) or 1.0
                 off = 0.035 * max(x1 - x0, y1 - y0)
                 ax.text((pa.x + pc.x) / 2 - dy / ln * off, (pa.y + pc.y) / 2 + dx / ln * off,
-                        f"{pa.ref} (port)" if step == 0 else pa.ref, fontsize=8.5, color=INK, ha="center",
+                        f"{pa.ref} (port)" if step in model.ports else pa.ref, fontsize=8.5, color=INK, ha="center",
                         va="center", path_effects=halo, zorder=7)
         ax.set_xlim(x0 - pad, x1 + pad)
         ax.set_ylim(y1 + pad, y0 - pad)                           # y runs down, as in KiCad
@@ -165,43 +248,34 @@ def loop(board, copper, model, result, path):
         ax = axes[-1]
         for pts in outline:
             ax.plot([p[0] for p in pts], [p[1] for p in pts], color=INK2, linewidth=0.9)
-        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, facecolor=INK, edgecolor=INK, linewidth=1.0, alpha=0.85))
+        for bx0, by0, bx1, by1 in boxes:
+            ax.add_patch(Rectangle((bx0, by0), bx1 - bx0, by1 - by0, facecolor=INK, edgecolor=INK, linewidth=1.0,
+                                   alpha=0.85))
         xs = [p[0] for pts in outline for p in pts] + [x0, x1]
         ys = [p[1] for pts in outline for p in pts] + [y0, y1]
         m = 0.04 * max(max(xs) - min(xs), max(ys) - min(ys))
         ax.set_xlim(min(xs) - m, max(xs) + m)
         ax.set_ylim(max(ys) + m, min(ys) - m)
-        _frame(ax, "Where the loop is on the board")
+        _frame(ax, "Where the loops are on the board" if pair else "Where the loop is on the board")
 
     # ---- title, result and legend
+    width = fig.get_figwidth()
     fig.text(left, down(0.32), result["name"], fontsize=13, color=INK, weight="bold", va="center")
-    line = f"L = {result['L_nH']:.1f} nH at {result['freq_Hz'] / 1e6:g} MHz     R = {result['R_mOhm']:.0f} mΩ"
-    shoot = result.get("switching", {}).get("overshoot_V")
-    if shoot is not None:
-        line += f"     overshoot {shoot:.1f} V"
-    limits = [f"{float(result[k]):g} {unit}" for k, unit in (("max_nH", "nH"), ("max_overshoot_V", "V"))
-              if result.get(k) is not None]
+    text = lines(width)
+    if limits and text[-1].endswith(badge):
+        text[-1] = text[-1][:-len(badge)].rstrip()
+    for k, line in enumerate(text):
+        sub = fig.text(left, down(0.64 + 0.28 * k), line, fontsize=10.5, color=INK, va="center")
     if limits:
         ok = result["status"] == "ok"
-        sub = fig.text(left, down(0.64), line + "     limit " + ", ".join(limits), fontsize=10.5, color=INK,
-                       va="center")
         fig.canvas.draw()
-        right = sub.get_window_extent().x1 / fig.bbox.width
-        fig.text(right + 0.012, down(0.64), "✓ within limit" if ok else "✗ over limit", fontsize=10, weight="bold",
+        right = sub.get_window_extent().x1 / fig.bbox.width if text[-1] else left - 0.012
+        fig.text(right + 0.012, down(0.64 + 0.28 * (len(text) - 1)), badge, fontsize=10, weight="bold",
                  color=SURFACE, va="center", bbox=dict(boxstyle="round,pad=0.3", facecolor=GOOD if ok else CRITICAL,
                                                        edgecolor="none"))
-    else:
-        fig.text(left, down(0.64), line + "     no limit set", fontsize=10.5, color=INK, va="center")
-    keys = [Patch(facecolor=colour[net], label=net) for net in model.nets[:len(NET_COLOURS)]]
-    if len(model.nets) > len(NET_COLOURS):
-        keys.append(Patch(facecolor=OTHER_NETS, label="also in the loop: " + ", ".join(model.nets[len(NET_COLOURS):])))
-    keys += [Patch(facecolor=INK2, alpha=POUR_ALPHA, label="lighter: poured copper"),
-             Line2D([], [], color=INK, linewidth=1.6, marker="o", markersize=4.5, markeredgecolor=SURFACE,
-                    label="part, shorted pad to pad in the model"),
-             Line2D([], [], color=INK, linewidth=1.6, linestyle=(0, (2, 2)), label="port: the loop is opened here"),
-             Line2D([], [], color=INK2, linewidth=1.2, linestyle=(0, (6, 4)), label="pours are meshed inside this box")]
-    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0), ncol=min(4, len(keys)),
-               frameon=False, fontsize=8.5, labelcolor=INK2, handlelength=1.8, columnspacing=1.6)
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0),
+               ncol=_legend_cols(keys, width - 0.9), frameon=False, fontsize=8.5, labelcolor=INK2, handlelength=1.8,
+               columnspacing=1.6)
     fig.savefig(path, facecolor=SURFACE)
     return path
 

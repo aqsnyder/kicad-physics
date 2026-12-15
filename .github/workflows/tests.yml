@@ -15,4 +15,8 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[test]"
       - run: kicad-physics fasthenry
+      - name: PyPEEC, the solver alone (its viewers pull in VTK and Qt)
+        run: |
+          pip install --no-deps "pypeec>=5.8"
+          pip install scilogger scisave joblib
       - run: pytest -q
