@@ -39,6 +39,7 @@ class Model:
     ports: tuple = (0,)     # which of `pads` are ports: more than one in a model of two loops
     boxes: list = None      # the boxes the pours are meshed in, when there are several
     inputs: dict = None     # what build() was given, to build the loop again in a wider box
+    margins: tuple = None   # mm, each loop's margin as used, in a model of two loops
 
 
 def parse_step(s):
@@ -223,14 +224,16 @@ def build_pair(board, first, second, freq=1e7, margin=4.0, mesh=0.5, copper=None
     meshed in both boxes on the finer of the two grids. Returns a Model whose `pads` are the first loop's
     steps then the second's, with `ports` saying where each loop starts."""
     copper = copper or Copper(board)
-    loops, boxes, meshes, notes = [], [], [], []
+    loops, boxes, meshes, margins, notes = [], [], [], [], []
     for port, path, m, g in (first, second):
         pads = resolve(board, copper, port, path)
         nets = sorted({p.net for pr in pads for p in pr})
-        _, box, _, used, note = _network(board, copper, nets, pads, margin if m is None else m, mesh if g is None else g)
+        _, box, room, used, note = _network(board, copper, nets, pads, margin if m is None else m,
+                                            mesh if g is None else g)
         loops.append(pads)
         boxes.append(box)
         meshes.append(used)
+        margins.append(room)
         notes += [f"{port}: {x}" for x in note]
     nets = sorted({p.net for pads in loops for pr in pads for p in pr})
     region = shapely.union(shapely.box(*boxes[0]), shapely.box(*boxes[1]))
@@ -244,8 +247,9 @@ def build_pair(board, first, second, freq=1e7, margin=4.0, mesh=0.5, copper=None
     x0, y0, x1, y1 = region.bounds
     text, cnt, length, _ = _write(board, n, loops, (x0, y0), freq,
                                   f"{board.path.name}, ports {first[0]} and {second[0]}", closed=True)
+    inputs = dict(board=board, first=first, second=second, freq=freq, margin=margin, mesh=mesh, copper=copper)
     return Model(text, cnt, nets, (x0, y0, x1, y1), length, None, min(meshes), loops[0] + loops[1], notes, None,
-                 ports=(0, len(loops[0])), boxes=boxes)
+                 ports=(0, len(loops[0])), boxes=boxes, inputs=inputs, margins=tuple(margins))
 
 
 class NoCurrents(Exception):
@@ -471,7 +475,9 @@ def prepare(b, lp, cfg, copper=None):
     return res, m
 
 
-WIDEN_PCT = 5           # a loop that moves by more than this when its box is widened is solved wider
+WIDEN_PCT = 5           # a loop whose inductance moves by more than this when its box is widened is solved wider
+AREA_PCT = 10           # and one whose area moves by more than this (0.8 dB of field)
+AREA_MIN_MM2 = 1.0      # but not for a move in area smaller than this
 WIDENINGS = 3           # at most this many times
 
 
@@ -480,52 +486,88 @@ def wider(margin):
     return margin + max(margin / 2, 3.0)
 
 
-def solve(res, m, binary=None, keep=None, widen=True):
+def _area(m, r, l, freq, flow):
+    """The area a solved model's current encloses, as a vector in mm2. NoCurrents when it can't be had."""
+    if flow is None:
+        raise NoCurrents("this fasthenry wrote no currents (Jreal.mat) with `-d grids`")
+    area, through = enclosed_area(m.net, bar_currents(m.net, *flow))
+    z = math.hypot(r, 2 * math.pi * freq * l)
+    if abs(abs(through) * z - 1) > 0.05:              # the solver puts one volt across the port
+        raise NoCurrents(f"the current through the port is {abs(through) * z:.2f} of what the impedance gives")
+    return area
+
+
+def _size(area):
+    return math.sqrt(sum(abs(c) ** 2 for c in area))
+
+
+def _moves(check):
+    """What still moves in a margin check, in words, or ''."""
+    out = []
+    if abs(check["moved_pct"]) > WIDEN_PCT:
+        out.append(f"the inductance {check['moved_pct']:+.0f} %")
+    if "area_moved_pct" in check and abs(check["area_moved_pct"]) > AREA_PCT and \
+            abs(check["area_moved_pct"]) * check["area_mm2"] / (100 + check["area_moved_pct"]) > AREA_MIN_MM2:
+        out.append(f"the area {check['area_moved_pct']:+.0f} %")
+    return " and ".join(out)
+
+
+def solve(res, m, binary=None, keep=None, widen=None):
     """Solve a prepared loop and finish its result.
 
     With `widen`, the loop is solved again in a box further out (`margin_check`, see wider()). The return current
     of a loop over a plane spreads beyond the loop's own pads, and a box that cuts it off raises the
-    inductance. Where the loop moves by more than WIDEN_PCT, the wider box is used and checked in turn,
-    up to WIDENINGS times. The model `m` is then the wider one."""
+    inductance and, more so, the area the current encloses. Where the inductance moves by more than
+    WIDEN_PCT or the area by more than AREA_PCT, the wider box is used and checked in turn, up to
+    WIDENINGS times. The model `m` is then the wider one."""
     from ..solvers import fasthenry
+    asked = res.pop("widen", True)       # the sidecar's margin_check
+    widen = asked if widen is None else widen
     if m is None:
         return res
     kp = Path(keep) / (slug(res["name"]) + ".inp") if keep else None
-    r, l, flow = fasthenry.solve(m.text, res["freq_Hz"], binary, keep=kp, currents=True)
+    f = res["freq_Hz"]
+    r, l, flow = fasthenry.solve(m.text, f, binary, keep=kp, currents=True)
+    try:
+        area, why = _area(m, r, l, f, flow), None
+    except NoCurrents as e:
+        area, why = None, e
     if widen and m.inputs:
-        first = m.margin
+        first, moved = m.margin, ""
         for k in range(WIDENINGS + 1):
             m2 = build(**m.inputs, margin=wider(m.margin))
-            r2, l2, flow2 = fasthenry.solve(m2.text, res["freq_Hz"], binary, currents=True)
-            moved = 100 * (l2 - l) / l
-            res["margin_check"] = {"margin_mm": m2.margin, "L_nH": round(float(l2) * 1e9, 2),
-                                  "moved_pct": round(float(moved), 1)}
-            if abs(moved) <= WIDEN_PCT or k == WIDENINGS:
+            r2, l2, flow2 = fasthenry.solve(m2.text, f, binary, currents=True)
+            try:
+                area2, why2 = _area(m2, r2, l2, f, flow2), None
+            except NoCurrents as e:
+                area2, why2 = None, e
+            check = {"margin_mm": m2.margin, "L_nH": round(float(l2) * 1e9, 2),
+                     "moved_pct": round(float(100 * (l2 - l) / l), 1)}
+            if area is not None and area2 is not None and _size(area) > 0:
+                check.update(area_mm2=round(_size(area2), 2),
+                             area_moved_pct=round(100 * (_size(area2) - _size(area)) / _size(area), 1))
+            res["margin_check"] = check
+            moved = _moves(check)
+            if not moved or k == WIDENINGS:
                 break
             vars(m).update(vars(m2))                  # the wider box is the loop's model from here on
-            r, l, flow = r2, l2, flow2
+            r, l, flow, area, why = r2, l2, flow2, area2, why2
         if m.margin != first:
-            m.notes.append(f"the inductance moved by more than {WIDEN_PCT} % when the box the pours are meshed in was "
-                           f"widened, so the box was taken out from {first:g} to {m.margin:g} mm round the loop's pads: "
-                           f"set margin = {m.margin:g} on this loop to start there (a coupling uses the loop's margin)")
-        if abs(res["margin_check"]["moved_pct"]) > WIDEN_PCT:
-            m.notes.append(f"the inductance still moves {res['margin_check']['moved_pct']:+.0f} % with the box at "
-                           f"{res['margin_check']['margin_mm']:g} mm: set a larger margin for this loop")
+            m.notes.append(f"the result moved when the box the pours are meshed in was widened, so the box was taken "
+                           f"out from {first:g} to {m.margin:g} mm round the loop's pads: set margin = {m.margin:g} on "
+                           f"this loop to start there")
+        if moved:
+            m.notes.append(f"with the box at {res['margin_check']['margin_mm']:g} mm the result still moves ({moved}): "
+                           f"set a larger margin for this loop")
         res.update(filaments=m.filaments, margin_mm=m.margin, mesh_mm=m.mesh, notes=m.notes)
         if kp:
             kp.write_text(m.text)
     res.update(L_nH=round(l * 1e9, 2), R_mOhm=round(r * 1e3, 1))
-    try:
-        if flow is None:
-            raise NoCurrents("this fasthenry wrote no currents (Jreal.mat) with `-d grids`")
-        area, through = enclosed_area(m.net, bar_currents(m.net, *flow))
-        z = math.hypot(r, 2 * math.pi * res["freq_Hz"] * l)
-        if abs(abs(through) * z - 1) > 0.05:          # the solver puts one volt across the port
-            raise NoCurrents(f"the current through the port is {abs(through) * z:.2f} of what the impedance gives")
-        res.update(area_mm2=round(math.sqrt(sum(abs(c) ** 2 for c in area)), 2), area_flat_mm2=round(abs(area[2]), 2),
+    if area is None:
+        res["notes"].append(f"the area the loop's current encloses is not given: {why}")
+    else:
+        res.update(area_mm2=round(_size(area), 2), area_flat_mm2=round(abs(area[2]), 2),
                    area_standing_mm2=round(math.hypot(abs(area[0]), abs(area[1])), 2))
-    except NoCurrents as e:
-        res["notes"].append(f"the area the loop's current encloses is not given: {e}")
     over = []
     if res["max_nH"] is not None and res["L_nH"] > float(res["max_nH"]):
         over.append("max_nH")
@@ -574,7 +616,7 @@ def cross_check(b, res, m, copper, voxel=None):
 def run(b, lp, cfg, binary=None, keep=None, copper=None):
     """Build and solve one [[loop]] table. Returns its result as a dict."""
     res, m = prepare(b, lp, cfg, copper)
-    return solve(res, m, binary=binary, keep=keep, widen=res.pop("widen"))
+    return solve(res, m, binary=binary, keep=keep)
 
 
 def _num(v, fmt="{:.1f}"):

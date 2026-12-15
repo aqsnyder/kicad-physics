@@ -347,12 +347,30 @@ Each of these is written into the result as a note, so you can see when a number
 Then the box itself is checked. The return current of a loop over a plane spreads out under the loop's
 tracks, beyond its pads, and a box that cuts it off raises the inductance. So every loop is solved a second
 time with the box taken half as far out again, and at least 3 mm further (`margin_check` in the result
-gives that margin, its inductance and how far it moved). Where the inductance moves by more than 5 %,
-the wider box becomes the loop's model and is checked in turn, up to three times, and a note names the
-margin to write on the loop. Write it: a coupling uses each loop's margin as written, and a later run
-starts there instead of solving the narrow box again.
-The check costs a second solve, on a bigger model; `margin_check = false` (for one loop, or at the top
-of the file) leaves it out once you know the margin a loop needs.
+gives that margin, its inductance and area, and how far each moved). Where the inductance moves by more
+than 5 %, or the area by more than 10 % (0.8 dB of field), the wider box becomes the loop's model and is
+checked in turn, up to three times, and a note names the margin to write on the loop. Write it: a later
+run then starts there instead of solving the narrow boxes again.
+
+The area settles more slowly than the inductance. The current a cut-off box forces round its edge
+lies far from the loop, so it adds little inductance but a lot of area. On a made-up board, a 0.3 mm
+track that runs 8 mm out from its parts and back over a pour:
+
+| Box (mm round the pads) | 3 | 6 | 9 | 13.5 | 20 |
+|---|---|---|---|---|---|
+| L (nH) | 15.4 | 14.2 | 13.2 | 13.2 | 13.2 |
+| Area (mm²) | 28.7 | 19.3 | 7.4 | 5.1 | 5.1 |
+
+Watching the inductance alone, the check would stop at 9 mm with the area half as large again as it
+is. That is why the area has a check of its own.
+
+A coupling is checked the same way, with both loops' boxes widened together, until M moves by 10 % or
+less (`margin_check`, with `margins_mm`). M between loops some way apart moves with the boxes more than
+either loop does: on a made-up board, a loop beside the far end of another's track saw M fall to a fifth
+once the pour under that track was in the box.
+
+The check costs a second solve, on a bigger model, and more where it widens; `margin_check = false` (for
+one loop or coupling, or at the top of the file) leaves it out once you know the margins they need.
 
 ### Checked by a second solver
 

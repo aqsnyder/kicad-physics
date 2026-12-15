@@ -117,3 +117,20 @@ def test_a_field_limit_needs_the_edge_and_how_often(lines, says):
     with pytest.raises(ValueError, match=says):
         loop.edge_inputs(lines)
     assert loop.edge_inputs({"max_dBuV_m": -3, "current_A": 2, "edge_ns": 5, "switch_kHz": 400})    # below 1 uV/m
+
+
+@pytest.mark.parametrize("check, says", [
+    ({"moved_pct": 1.0}, ""),
+    ({"moved_pct": 8.0}, "the inductance +8 %"),
+    ({"moved_pct": 1.0, "area_mm2": 10.0, "area_moved_pct": -20.0}, "the area -20 %"),
+    ({"moved_pct": 1.0, "area_mm2": 1.5, "area_moved_pct": -40.0}, ""),        # 1 mm2 less: too small to count
+    ({"moved_pct": -6.0, "area_mm2": 30.0, "area_moved_pct": 12.0}, "the inductance -6 % and the area +12 %"),
+])
+def test_what_a_margin_check_counts_as_moving(check, says):
+    from kicad_physics.checks import loop
+    assert loop._moves(check) == says
+
+
+def test_a_box_is_widened_by_half_and_at_least_3_mm():
+    from kicad_physics.checks import loop
+    assert [loop.wider(m) for m in (2, 4, 6, 9)] == [5, 7, 9, 13.5]

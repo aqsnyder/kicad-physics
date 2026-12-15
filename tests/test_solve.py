@@ -232,7 +232,10 @@ def test_a_box_that_cuts_off_the_return_is_widened_until_it_settles(tmp_path):
     assert wide["margin_mm"] > 3.0                    # the pour under the far end of the track is in the box now
     assert wide["L_nH"] < 0.9 * tight["L_nH"]
     assert abs(wide["margin_check"]["moved_pct"]) <= model.WIDEN_PCT
-    assert any("taken out from 3 to" in n for n in wide["notes"])
+    assert abs(wide["margin_check"]["area_moved_pct"]) <= model.AREA_PCT
+    assert wide["margin_mm"] == 13.5                  # at 9 the inductance has settled, but not the area
+    assert wide["area_mm2"] < 0.25 * tight["area_mm2"]
+    assert any("taken out from 3 to 13.5" in n for n in wide["notes"])
 
 
 def test_a_loop_that_settles_at_once_keeps_its_box(tmp_path):

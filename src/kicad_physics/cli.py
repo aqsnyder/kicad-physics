@@ -139,7 +139,7 @@ def do_loops(run):
     coupled = [coupling.prepare(b, cp, cfg, run.copper) for cp in pairs]
     keep = getattr(a, "keep", None)
     with ThreadPoolExecutor(max(1, getattr(a, "jobs", 2))) as ex:      # the solver runs are what take the time
-        done = [ex.submit(loop.solve, *rm, binary=binary, keep=keep, widen=rm[0].pop("widen")) for rm in prepared]
+        done = [ex.submit(loop.solve, *rm, binary=binary, keep=keep) for rm in prepared]
         done += [ex.submit(coupling.solve, *rm, binary=binary, keep=keep) for rm in coupled]
         solved = [f.result() for f in done]
         if check:                                     # the same loops again, by the other solver
