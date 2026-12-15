@@ -50,6 +50,35 @@ def test_a_pinched_plane_adds_inductance(tmp_path):
     assert 1.1 * whole < pinched < 3 * whole          # the return current has to squeeze through the neck
 
 
+def area(tmp_path, text, **lp):
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(text)
+    r = model.run(board.load(p), dict(port="P1:1-2", path=["J1:2-1"], **lp), {})
+    assert not any("area" in n for n in r["notes"])
+    return r["area_mm2"], r["area_flat_mm2"], r["area_standing_mm2"]
+
+
+def test_the_area_a_loop_of_track_encloses_is_the_area_inside_its_centre_line(tmp_path):
+    assert area(tmp_path, rectangle_loop()) == pytest.approx((200.0, 200.0, 0.0), abs=0.05)
+    assert area(tmp_path, rectangle_loop(a=30.0, b=5.0)) == pytest.approx((150.0, 150.0, 0.0), abs=0.05)
+    assert area(tmp_path, trace_over_plane(plane=False)) == pytest.approx((100.0, 100.0, 0.0), abs=0.05)   # 20 x 5
+
+
+def test_over_a_plane_the_area_is_the_length_times_the_height(tmp_path):
+    """20 mm of track 1 mm above its return. The return current gathers under the track at 10 MHz, and
+    spreads over the pour at 1 kHz, where it comes back down the pour's middle, between the two vias."""
+    whole, flat, standing = area(tmp_path, trace_over_plane())
+    assert standing == pytest.approx(20.0, abs=0.1) and flat < 3.5 and whole < 20.5
+    _, slow_flat, slow_standing = area(tmp_path, trace_over_plane(), freq=1e3)
+    assert slow_standing == pytest.approx(20.0, abs=0.1) and slow_flat > 2 * flat
+
+
+def test_a_pinched_plane_makes_the_current_go_round(tmp_path):
+    whole, *_ = area(tmp_path, trace_over_pinched_plane(pinched=False))
+    pinched, flat, standing = area(tmp_path, trace_over_pinched_plane())
+    assert pinched > 1.8 * whole and flat > 30 and standing == pytest.approx(20.2, abs=0.3)
+
+
 def test_a_side_drawn_in_pieces_solves_like_one_segment(tmp_path):
     # the pieces differ in direction by a few microradians: FastHenry takes filaments as parallel only
     # below 0.3 urad, and its formula for the rest blows up when they touch end to end
@@ -139,22 +168,47 @@ def test_a_loop_with_its_switching_edge(tmp_path, capsys):
     (tmp_path / "t.physics.toml").write_text(SIDECAR + edge + "max_overshoot_V = 60\n")
     assert cli.main(["loops", str(board_file)]) == 0
     out = capsys.readouterr().out
-    assert "| Loop | L (nH) | Limit (nH) | R (mΩ) | Overshoot (V) | Limit (V) | Ring (MHz) | Result |" in out
+    assert "| Loop | L (nH) | Limit (nH) | R (mΩ) | Area (mm²) | Overshoot (V) | Limit (V) | Ring (MHz) | Result |" in out
+    assert "| big loop | 32.1 | – | 64 | 200.0 | 2 | 5 | 400 |" in out     # what it radiates, in the ranking
     (r,) = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())["loops"]
     sw, l = r["switching"], r["L_nH"]
     assert sw["spike_V"] == pytest.approx(l * 2 / 5, abs=0.01) and sw["energy_nJ"] == pytest.approx(2 * l, abs=0.01)
     assert sw["ring_MHz"] == pytest.approx(1e-6 / (2 * math.pi * math.sqrt(l * 1e-9 * 100e-12)), abs=0.06)
     assert sw["loss_mW"] == pytest.approx(2 * l * 0.4, abs=0.01) and r["over"] == [] and r["status"] == "ok"
+    assert r["area_mm2"] == pytest.approx(200.0, abs=0.05) and r["area_flat_mm2"] == pytest.approx(200.0, abs=0.05)
+    assert sw["field_dBuV_m"] == 32.1 and sw["field_uV_m"] == pytest.approx(40.3, abs=0.1) and sw["field_from_MHz"] == 63.7
     md = (tmp_path / "t.physics" / "loops" / "report.md").read_text()
     assert "Overshoot of the switch node at turn-off" in md and "a snubber's starting value" in md
+    assert "## What each loop radiates by itself" in md and "| Field at 3 m from this loop alone | 32.1 dBµV/m" in md
+    assert "| Area the current encloses | 200.0 mm² (flat on the board" in md
     (tmp_path / "t.physics.toml").write_text(SIDECAR + edge + "max_overshoot_V = 20\n")
     assert cli.main(["loops", str(board_file), "--no-record"]) == 1         # within max_nH, over the volts
     assert "OVER LIMIT" in capsys.readouterr().out
+    (tmp_path / "t.physics.toml").write_text(SIDECAR + edge + "max_dBuV_m = 30\n")
+    assert cli.main(["loops", str(board_file)]) == 1                        # and over the field allowed
+    assert "| big loop | 32.1 | 30 | 64 |" in capsys.readouterr().out
+    (r,) = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())["loops"]
+    assert r["over"] == ["max_dBuV_m"] and r["status"] == "over"
+    (tmp_path / "t.physics.toml").write_text(SIDECAR + edge + "max_dBuV_m = 35\n")
+    assert cli.main(["loops", str(board_file), "--no-record"]) == 0
+
+
+def test_a_solver_that_writes_no_currents_still_gives_the_inductance(tmp_path, capsys, monkeypatch):
+    real = fasthenry.solve
+    monkeypatch.setattr(fasthenry, "solve", lambda *a, **k: (*real(*a, **dict(k, currents=False)), None))
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR + "current_A = 2\nedge_ns = 5\nswitch_kHz = 400\n")
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb")]) == 0
+    assert "What each loop radiates" not in capsys.readouterr().out
+    (r,) = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())["loops"]
+    assert 40 < r["L_nH"] < 80 and "area_mm2" not in r and "field_dBuV_m" not in r["switching"]
+    assert any("wrote no currents" in n for n in r["notes"])
 
 
 @pytest.mark.parametrize("lines, says", [
     ("edge_ns = 5\n", "needs current_A"),
     ("current_A = 2\nmax_overshoot_V = 20\n", "max_overshoot_V needs edge_ns"),
+    ("current_A = 2\nedge_ns = 5\nmax_dBuV_m = 30\n", "max_dBuV_m needs edge_ns"),
     ("current_A = 2\nedge_ns = 0\n", "edge_ns must be a number above zero"),
     ('current_A = "2 A"\n', "current_A must be a number above zero"),
 ])

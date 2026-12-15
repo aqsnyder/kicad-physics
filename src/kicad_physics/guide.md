@@ -64,9 +64,17 @@ the measured value, so a later change that makes the loop worse fails the check.
 When you know what switches in the loop, add `current_A` (the current the switch turns off), `edge_ns`
 (how long it takes to fall), `node_pF` (the capacitance of the switch node) and `switch_kHz`. The
 result then carries the overshoot of the switch node at turn-off, the ring frequency, the resistance
-that damps it and the energy lost, and `max_overshoot_V` is a limit in volts. Take the figures from the
-data sheets; do not guess them, and leave them out when you have none: the inductance alone is still
+that damps it and the energy lost, and `max_overshoot_V` is a limit in volts. With `edge_ns` and
+`switch_kHz` it also carries the field the loop radiates by itself at 3 m, and the loops are ranked
+by it, the loudest first; `max_dBuV_m` is a limit on it. Take the figures from the data sheets; do
+not guess them, and leave them out when you have none: the inductance and the area alone are still
 a result.
+
+Every solved loop carries `area_mm2`, the area its current encloses, split into the part that lies
+flat on the board and the part that stands between the layers. To shrink the first, bring the parts
+together; to shrink the second, bring the return closer under the track (a nearer plane, a via
+beside the pad). Report the field as a ranking of the loops and as what a change is worth (half the
+area is 6 dB), never as what the board will measure: cables and ringing are not in it.
 
 ## Naming a rail
 
@@ -234,8 +242,8 @@ key changes meaning or goes away.
 | `sidecar.sha256` | the sidecar file it was made from |
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
 | `selftest.notes[]` | what the reader did not read |
-| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `max_nH`, `max_overshoot_V`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
-| `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V` |
+| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
+| `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V`, and with `edge_ns` and `switch_kHz` what the loop radiates by itself at 3 m: `field_dBuV_m`, `field_uV_m` (rms, the most any harmonic radiates) and `field_from_MHz` (where that level is reached) |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |
 | `senses[]` | per sense table: `name`, `status`, `resistor`, `mOhm`, `current_A`, `ideal_mV` (the resistor's own drop), `error_mV` (what the copper adds), `error_pct`, `reads_as_mOhm`, `max_error_pct`, `over[]`, `notes[]`, and `sides[]` (`net`, `tap`, `error_mV`, `path_mOhm`, `rail`: that side solved as a rail, `plot`) |
@@ -260,7 +268,9 @@ in the layout.
 Loop inductance is the copper's share: every part is a short between its pad centres, so package and
 capacitor inductance come on top. There is no dielectric, so no capacitance and no resonance. Copper
 on nets outside the loop is not there, and neither are eddy currents in pours beyond the meshed box.
-Vias are solid bars.
+Vias are solid bars. The field a loop radiates is the loop's own, as a small loop carrying a
+trapezoid of current: cables, ringing, and the planes and cans that shield it are not in it, so it
+ranks the loops and does not predict a measurement.
 
 A rail's drop is the copper's share as well: connectors, wires, solder and the parts in the path come
 on top. It is the DC answer at one copper temperature (`temp_C`, 25 °C unless set; copper gains 0.39 %

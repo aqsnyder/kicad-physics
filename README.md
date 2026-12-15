@@ -12,7 +12,7 @@ Eight checks are in this version:
 | Check | Command | What it tells you |
 |---|---|---|
 | Reader self-test | `kicad-physics selftest` | Whether the tool sees every net on the board as one piece of copper. Run it first: every other check trusts the copper it finds. |
-| Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry. |
+| Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry, and the area its current encloses. Say what switches in a loop and it adds the overshoot, the ring frequency and what the loop radiates by itself, so the loops can be ranked. |
 | DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. Also whether the copper outlasts the fuse in a fault, and what the copper adds to a current-sense reading. |
 | Heat | `kicad-physics thermal` | For each case you describe (what each part gives off, the air around the board): the temperature of the copper on every layer, the hottest point, and each part's pads and junction. Metal-core boards included. |
 | Return paths | `kicad-physics returns` | Where a track's return current cannot follow it: tracks that cross a split or a gap in the plane next to them or run off its edge, and layer changes with nothing close by to take the return across. |
@@ -28,10 +28,10 @@ or an agent.
 $ kicad-physics all hw/tag-board/tag-board.kicad_pcb
 Self-test of the reader: 41 nets with two or more pads, 41 read as one piece of copper.
 
-| Loop | L (nH) | Limit (nH) | R (mΩ) | Result |
-|---|---|---|---|---|
-| EPD boost: Q2, D1, VGH cap C14 | 51.6 | 8 | 238 | OVER LIMIT |
-| Module supply: U1 VDD, C5 (100n) | 3.5 | 5 | 15 | ok |
+| Loop | L (nH) | Limit (nH) | R (mΩ) | Area (mm²) | Result |
+|---|---|---|---|---|---|
+| EPD boost: Q2, D1, VGH cap C14 | 51.6 | 8 | 238 | 200.0 | OVER LIMIT |
+| Module supply: U1 VDD, C5 (100n) | 3.8 | 5 | 15 | 4.5 | ok |
 
 | Rail | Net | I (A) | R (mΩ) | Drop (mV) | Loss (mW) | Peak (A/mm²) | Largest via (A) | Result |
 |---|---|---|---|---|---|---|---|---|
@@ -171,6 +171,14 @@ at 2 to 6 nH; tens of nH means the parts are spread out or the return path is cu
 
 `R` is the copper's AC resistance at `freq`.
 
+`Area` is the area the loop's current encloses, in mm², with the current shared between the copper as
+the solver found it at `freq`. A loop of track on one layer encloses the area inside its centre line.
+A track over a plane encloses its length times the height between the two, because the return current
+gathers under the track. The study record says how much of the area lies flat on the board (bring the
+parts together) and how much stands between the layers (bring the return closer). It is what the loop
+radiates with and what a field passing through it picks up, so it is worth watching beside the
+inductance: a pour can lower the inductance of a loop and leave its area as it was.
+
 ### In volts and megahertz
 
 A loop that also says what switches in it is reported in the units you see on a scope:
@@ -185,6 +193,7 @@ edge_ns = 8                  # how long that current takes to fall
 node_pF = 120                # the capacitance of the switch node: the switch's output, the diode, the copper
 switch_kHz = 600             # how often
 max_overshoot_V = 6          # optional limit, beside or in place of max_nH
+max_dBuV_m = 30              # optional limit on what the loop radiates by itself (see below)
 ```
 
 | Reported | It is | From |
@@ -194,6 +203,7 @@ max_overshoot_V = 6          # optional limit, beside or in place of max_nH
 | Damping resistance | √(L/C): the value a snubber's resistor starts from | `node_pF` |
 | Overshoot | how far the switch node rises above its rail at turn-off | `edge_ns`, `node_pF`, or both |
 | Energy | L I² / 2, lost at every turn-off, and in mW with `switch_kHz` | `current_A` |
+| Field at 3 m | what the loop radiates by itself, to rank it against the others | `edge_ns`, `switch_kHz` |
 
 With `edge_ns` alone the overshoot is L × dI/dt. With `node_pF` the node rings, and the overshoot is
 the first peak of that ringing with nothing to damp it: I × √(L/C) when the current stops at once,
@@ -201,6 +211,50 @@ less when the edge is slow against the ring, and never more than twice L × dI/d
 from the copper's inductance alone, so the parts' own inductance adds to it; the real peak is
 somewhat lower than an undamped one. Take the times and the capacitance from the data sheets at the
 voltage the node sits at, or from a scope: the ring frequency of a built board gives back L × C.
+
+### Which loop is the loudest
+
+A loop that gives `edge_ns` and `switch_kHz` also gets the field it radiates by itself, and the loops
+are listed with the loudest first:
+
+```
+| Loop | L (nH) | Limit (nH) | R (mΩ) | Area (mm²) | Overshoot (V) | Limit (V) | Ring (MHz) | Result |
+|---|---|---|---|---|---|---|---|---|
+| EPD boost: Q2, D1, VGH cap C14 | 51.0 | 8 | 115 | 200.0 | 19.1 | 6 | 64 | OVER LIMIT |
+| 5 V buck: U3, input cap C21 | 3.8 | 5 | 15 | 4.5 | 1.9 | – | – | ok |
+
+What each loop radiates by itself, the loudest first:
+
+| Loop | Field at 3 m (dBµV/m) | Limit (dBµV/m) | From (MHz) | Area (mm²) | Current (A) | Edge (ns) | Switched at (kHz) |
+|---|---|---|---|---|---|---|---|
+| EPD boost: Q2, D1, VGH cap C14 | 29.0 | – | 40 | 200.0 | 1.5 | 8 | 600 |
+| 5 V buck: U3, input cap C21 | 10.6 | – | 80 | 4.5 | 2 | 4 | 1200 |
+```
+
+The loop is taken as a small loop aerial carrying a trapezoid of current. Such a loop radiates
+E = 120π² × I × A / (λ² × r) at its strongest, and up to twice that with the reflection off the floor
+of a test site, so the field rises with the square of the frequency. The harmonics of a trapezoid
+fall with the square of the frequency beyond 1 / (π × edge). The two cancel: from that frequency up,
+no harmonic radiates more than
+
+    E = 480 × A × I × f / (c² × edge × r)
+
+with A the loop's area, I the current, f how often it switches and r the distance, 3 m here. The
+figure given is that level as a receiver reads it (rms, 3 dB below the peak), and `From` is the
+frequency where it is reached; below it the field falls away at 20 dB a decade. Twice the area, twice
+the current, twice as often or an edge twice as fast are 6 dB each.
+
+Use it to rank the loops and to see what a change is worth. It is not the board's emission:
+
+- cables and copper that the loops disturb usually radiate more than the loops do, and nothing here
+  models them (common-mode current);
+- a loop that rings puts a peak at `Ring` above this level, the higher the less it is damped;
+- a can, a plane of another net over the loop or an enclosure takes some of it away;
+- the current is taken to switch between nothing and `current_A`.
+
+For scale, the limits for equipment in the home (CISPR 32 and FCC part 15, class B) are 40 dBµV/m at
+3 m from 30 MHz; check the standard that applies to the product for its own figures. `max_dBuV_m`
+is a limit of your own for one loop, to hold a layout to what it reached.
 
 ### What is modelled, and what isn't
 
@@ -213,6 +267,9 @@ voltage the node sits at, or from a scope: the ring frequency of a built board g
   so the result is the layout's share of the loop.
 - **Not modelled**: dielectric (no capacitance, so no resonance), copper on nets outside the loop,
   and eddy currents in pours beyond `margin`.
+- **The area**: the solver's own currents in every bar of the model (FastHenry's `-d grids`), summed
+  as a magnetic moment and closed through the port. A fasthenry that does not write them gives the
+  inductance without the area, with a note.
 
 The model is checked against the exact copper before it is solved, so a loop the board closes is not
 reported open because of the grid:
@@ -235,8 +292,15 @@ Each of these is written into the result as a note, so you can see when a number
 | The same track with the return 5 mm away on the same layer | | 37.8 nH |
 | A 20 mm track over a pour that is cut in two but for a 0.2 mm neck | whole pour: 15.7 nH | 20.7 nH |
 
+| Area of the 20 × 10 mm rectangle | 200 mm² | 200.0 mm² |
+| Area of the track over the pour, at 10 MHz | 20 × 1 mm standing between the layers | 20.0 mm² standing, 2.6 flat |
+| The same at 1 kHz, where the return spreads over the pour | the same standing | 20.0 mm² standing, 6.3 flat |
+| Area with the pour cut in two but for the neck | whole pour: 21.4 mm² | 42.6 mm² |
+
 These run as tests (`pytest`); they skip where `fasthenry` isn't installed. The overshoot formula is
-tested against the same circuit stepped through time.
+tested against the same circuit stepped through time, and the field against the harmonics of a
+trapezoid taken from the wave itself, each radiated as a small loop: none is above the level given,
+and the strongest beyond the corner is within 1 dB of it.
 
 Mesh size, on the last case: 21.1 nH at 1 mm, 20.7 at 0.5, 20.2 at 0.25. Solve time grows fast with
 the grid (0.1 s, 0.1 s and 11 s here; the whole pour has twice the filaments and takes 4 s at 0.5 mm
