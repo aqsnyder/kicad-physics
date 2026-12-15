@@ -7,7 +7,7 @@ a switching loop has, where a rail drops, what gets hot. This tool reads the boa
 things out from the real copper, and gives each one a number, a pass or fail, and a study record you can
 file with the design.
 
-Seven checks are in this version:
+Eight checks are in this version:
 
 | Check | Command | What it tells you |
 |---|---|---|
@@ -18,6 +18,7 @@ Seven checks are in this version:
 | Return paths | `kicad-physics returns` | Where a track's return current cannot follow it: tracks that cross a split or a gap in the plane next to them or run off its edge, and layer changes with nothing close by to take the return across. |
 | Impedance | `kicad-physics impedance` | For each line you name, a single track or a pair: the impedance of its tracks as routed, from their width, the planes and pours round them and the board's own stack-up, and how much of the line's length is off its target. |
 | Clearance | `kicad-physics clearance` | For the nets whose voltages you give: whether the copper round them is as far away as IPC-2221B asks for that voltage, on every layer, with a pad counted as open copper. Writes the same demands as KiCad custom rules. |
+| Keep-outs | `kicad-physics keepout` | For each area you say must stay clear, an antenna's above all: the copper that lies inside it on any layer, by layer and net. |
 
 `kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
 still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
@@ -69,7 +70,7 @@ under WSL. The self-test and the rail check need no outside solver.
 
 What to check is written in `<board>.physics.toml` beside the board (or `-c FILE`). The self-test
 and the return-path screen need no sidecar file; the loop check needs its loops, the rail check its
-rails, the heat check its cases, the impedance check its lines and the clearance check its voltages.
+rails, the heat check its cases, the impedance check its lines, the clearance check its voltages and the keep-out check its areas.
 
 ```toml
 freq = 10e6      # Hz the loops are solved at (default 10 MHz)
@@ -843,6 +844,59 @@ To repeat it on your board, run `kicad-cli pcb drc --all-track-errors`: without 
 reports one clearance error for each track, and it stops counting at 499 of them. KiCad is not run
 by the tests; `tests/test_clearance.py` holds the check to gaps drawn at known distances.
 
+## Keep-outs
+
+A chip antenna's data sheet draws an area that must hold no copper: no ground under it, no tracks
+past it, on any layer. KiCad's rule areas keep the router and the zone filler out of an area, on the
+layers they were drawn on. The usual mistake is not copper inside a rule area. It is a rule area that
+was drawn on the top layer only, or a little too small, or never: the planes on the inner layers then
+run under the antenna and nothing objects.
+
+`kicad-physics keepout BOARD` asks the question from the data sheet's end. You give the area, and it
+lists the copper inside it, tracks, pads, vias and pours of every net and of none, on every copper
+layer.
+
+```toml
+[[keepout]]
+name = "Chip antenna"
+around = "ANT1"                  # the box round this part's pads,
+margin_mm = 3                    # widened by this much on every side
+# box = [130.6, 99.4, 141.4, 106.6]   # or a box in board millimetres: x0, y0, x1, y1
+# area = "ANT_KEEPOUT"           # or the outline of the rule area that has this name in KiCad
+allow_nets = ["ANT_FEED"]        # copper that belongs inside: the feed,
+allow_parts = ["C9"]             # and the pads of the matching parts
+# layers = ["F.Cu", "In*"]       # judge only these layers (default: all copper layers)
+# max_mm2 = 0                    # copper let through, summed over the layers (default: none)
+```
+
+```
+$ kicad-physics keepout hw/tag-board/tag-board.kicad_pcb
+| Keep-out | Area | Size (mm) | Layers | Copper inside, all layers (mm²) | Where | Nearest copper outside (mm) | Result |
+|---|---|---|---|---|---|---|---|
+| Chip antenna | 3 mm round the pads of ANT1 | 10.8 × 7.2 | 4 | 78.20 | In1.Cu: `GND` (a pour); In2.Cu: `+3V3` (a pour); B.Cu: `LED_K` (a track) | 6.40 on F.Cu | COPPER INSIDE |
+```
+
+![A keep-out's drawing: one panel per layer round the antenna, with the ground plane's notch too small
+on In1.Cu, the supply plane not notched at all on In2.Cu, and a track passing under the antenna on
+B.Cu](docs/keepout-figure.png)
+
+The top layer is clear and was the only one anybody looked at. The ground plane's notch stops 1.4 mm
+short of the area, the supply plane has no notch, and a track runs under the antenna on the bottom.
+The record has a row for each layer, with the nets and what of each is inside, and for a clear layer
+how far outside the area its nearest copper is, which is the room left before it stops being clear.
+
+The pads of the part an area is drawn `around` never count. Everything else has to be allowed by
+name: a ground pour that reaches a matching capacitor's pad inside the area is exactly what this is
+for. `around` knows the part's pads, not its body or its courtyard: take the margin from the data
+sheet's drawing measured from the pads, or give the area as a `box`. With `area`, the outline comes
+from the rule area of that name in the board (name it in its properties), which keeps the tool and
+KiCad on one outline; the check still looks on every layer, whichever layers the rule area is on.
+
+What it does not do: it does not know what the area is for, so it cannot say how much a piece of
+copper matters to an antenna's tuning or pattern, and it reads no copper drawn inside a footprint,
+which is what a printed antenna is made of. It is a statement about the copper, with a drawing, to
+file next to the antenna's data sheet.
+
 ## Study records
 
 Each check writes a folder you can keep with the design data: `<board>.physics/<check>/` beside the
@@ -881,6 +935,10 @@ tag-board.physics/
     report.html  report.md  summary.json
     clearance.png                                              the nets with a voltage, layer by layer
     clearance.kicad_dru                                        the same demands as KiCad custom rules
+    inputs/          the sidecar file
+  keepout/
+    report.html  report.md  summary.json
+    keepout1_Chip_antenna.png                                  one drawing per keep-out
     inputs/          the sidecar file
 ```
 
@@ -961,7 +1019,8 @@ the part is written there.
 
 Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap, a heat case or a line
 is open, in error or over its limit, the return-path screen lists more than `max_listed`, copper is
-closer than its voltage allows, or for `status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
+closer than its voltage allows, a keep-out has copper in it, or for `status` a record is missing,
+failing or stale. 2: the board, the sidecar file or the solver couldn't
 be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard

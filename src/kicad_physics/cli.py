@@ -7,6 +7,7 @@
     kicad-physics returns board.kicad_pcb      where a track's return current cannot follow it in the plane
     kicad-physics impedance board.kicad_pcb    what the routed tracks of a line come to, against its target
     kicad-physics clearance board.kicad_pcb    is the copper far enough apart for the voltage between it?
+    kicad-physics keepout board.kicad_pcb      is an area that must stay clear of copper clear on every layer?
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
     kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
     kicad-physics guide                        how to run a study, for a person or an agent
@@ -18,7 +19,7 @@ also says what has changed since it.
 
 Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail, a heat case or a line
 is open, in error or over a limit; more return-path findings than allowed; copper too close for its
-voltage), or for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a
+voltage; copper in a keep-out), or for status, a record is missing, failing or out of date. 2: the board, the sidecar file or a
 solver couldn't be used.
 """
 import argparse
@@ -29,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import clearance, impedance, loop, rail, returns, selftest, sense, thermal
+from .checks import clearance, impedance, keepout, loop, rail, returns, selftest, sense, thermal
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -249,6 +250,22 @@ def do_clearance(run):
     return res, moved, page
 
 
+def do_keepout(run):
+    solved = keepout.run(run.board, run.copper, run.cfg)
+    if not solved:
+        raise UsageError(f"{run.cpath} lists no keep-outs")
+    results = [r for r, _ in solved]
+    print(keepout.table(results))
+    for note in dict.fromkeys(n for r in results for n in r.get("notes", [])):
+        print(f"note: {note}", file=sys.stderr)
+    moved = keepout.since(run.previous("keepout"), results, run.prov["board"]["sha256"])
+    if moved is not None:
+        print("\n" + "\n".join(keepout.since_lines(moved, results)))
+    folder = run.folder("keepout")
+    page = keepout.write_record(folder, run.board, run.copper, solved, run.prov, run.cpath, moved) if folder else None
+    return results, moved, page
+
+
 def cmd_selftest(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -325,6 +342,17 @@ def cmd_clearance(a, argv):
     return 0 if ok else 1
 
 
+def cmd_keepout(a, argv):
+    run = Run(a, argv, need_sidecar=True)
+    results, moved, page = do_keepout(run)
+    ok = all(r["status"] == "ok" for r in results)
+    summary = dict(run.prov, check="keepout", status="ok" if ok else "fail", keepouts=results)
+    if moved is not None:
+        summary["keepouts_since"] = moved
+    run.done(summary, [("keepout", page)])
+    return 0 if ok else 1
+
+
 def cmd_all(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -394,6 +422,16 @@ def cmd_all(a, argv):
         pages.append(("clearance", page))
     else:
         print("note: no [clearance] table in the sidecar file, so clearances are not measured", file=sys.stderr)
+    if run.cfg.get("keepout"):
+        print()
+        results, moved, page = do_keepout(run)
+        summary["keepouts"] = results
+        if moved is not None:
+            summary["keepouts_since"] = moved
+        ok = ok and all(r["status"] == "ok" for r in results)
+        pages.append(("keepout", page))
+    else:
+        print("note: no [[keepout]] tables in the sidecar file, so no keep-out is checked", file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -417,6 +455,8 @@ def cmd_status(a, argv):
         checks.append("impedance")
     if "clearance" in cfg:
         checks.append("clearance")
+    if cfg.get("keepout"):
+        checks.append("keepout")
     for check in checks:
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
@@ -516,6 +556,9 @@ def parser():
           "Measure the gap between every net that has a voltage in the sidecar file's [clearance] table and the "
           "copper near it, hold each against IPC-2221B's spacing for that voltage, and write the same demands as "
           "KiCad custom rules.", cmd_clearance)
+    check("keepout", "is an area that must stay clear of copper clear on every layer?",
+          "For each [[keepout]] table in the sidecar file (a margin round a part, a box, or a rule area named in "
+          "the board): list the copper that lies inside it, layer by layer.", cmd_keepout)
     p = check("all", "the self-test, then every check the sidecar file defines",
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)

@@ -84,6 +84,15 @@ class Fill:
 
 
 @dataclass
+class Area:
+    """A rule area (keep-out) drawn in the board or inside a footprint."""
+    name: str
+    layers: tuple
+    pts: list               # [(x, y), ...] outline
+    ref: str = ""           # the part whose footprint holds it, if one does
+
+
+@dataclass
 class Board:
     path: Path
     copper: list            # copper layer names, top to bottom
@@ -96,6 +105,7 @@ class Board:
     stack: list = field(default_factory=list)     # [{name, type, thickness, material, epsilon_r}], top to bottom
     mask: dict = field(default_factory=dict)      # outer copper layer -> (solder mask mm, its epsilon_r or None)
     edge: list = field(default_factory=list)      # board outline as polylines [[(x, y), ...], ...], for drawings
+    areas: list = field(default_factory=list)     # the rule areas (keep-outs) drawn in KiCad
     notes: list = field(default_factory=list)     # what the reader left out or assumed
     version: str = ""                             # the file's format version and the KiCad that wrote it
 
@@ -356,6 +366,21 @@ def load(path):
             pts = [(float(p[1]), float(p[2])) for p in findall(find(fpoly, "pts"), "xy")]
             if len(pts) >= 3:
                 b.fills.append(Fill(net, str(val(fpoly, "layer")), pts, uuid=uuid(zn)))
+
+    # ---- rule areas, the board's own and those inside footprints (saved in board coordinates too)
+    def add_areas(node, ref=""):
+        for zn in findall(node, "zone"):
+            poly = find(zn, "polygon")
+            if find(zn, "keepout") is None or poly is None:
+                continue
+            pts = _outline(find(poly, "pts") or [])
+            if len(pts) >= 3:
+                b.areas.append(Area(str(val(zn, "name", "")), cu_layers(zn), pts, ref))
+
+    add_areas(root)
+    for fp in findall(root, "footprint"):
+        ref = next((str(q[2]) for q in findall(fp, "property") if str(q[1]) == "Reference"), "")
+        add_areas(fp, ref)
 
     # ---- copper drawn as graphics: a filled shape is a pour, an outline or a line is a track
     loose = 0

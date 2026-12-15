@@ -380,3 +380,28 @@ def pad_beside_a_track(gap, nets=("HV", "LOW"), ref="J1", y=110.0):
     """A 1 mm square pad of the first net at (110, y) and a 0.2 mm track of the second net `gap` mm below it."""
     return [part_pads(ref, [("1", 110, y, nets[0], 1, 1)]),
             track(nets[1], 105, y + 0.5 + gap + 0.1, 125, y + 0.5 + gap + 0.1, 0.2)]
+
+
+# ---- boards for the keep-out check
+
+def rule_area(name, layers, x0, y0, x1, y1):
+    """A rule area (keep-out) as KiCad saves it: an outline and what it forbids, with no fill."""
+    on = f'(layer "{layers[0]}")' if len(layers) == 1 else "(layers " + " ".join(f'"{x}"' for x in layers) + ")"
+    named = f' (name "{name}")' if name else ""
+    return (f" (zone {on}{named} (hatch full 0.5) (keepout (tracks not_allowed) (vias not_allowed) (pads allowed)"
+            f" (copperpour not_allowed) (footprints allowed)) (polygon {_pts([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])}))")
+
+
+def antenna_corner(notch=True, feed=True):
+    """A chip antenna ANT1 in the corner of a four-layer board, with its feed and a matching capacitor C9,
+    a ground plane on In1.Cu that is notched under it (or not), a supply plane on In2.Cu that is not, and
+    a track that passes under it on B.Cu."""
+    ground = [(100, 100), (132, 100), (132, 106), (140, 106), (140, 122), (100, 122)] if notch else [
+        (100, 100), (140, 100), (140, 122), (100, 122)]
+    items = [poured("GND", "In1.Cu", ground), pour("+3V3", "In2.Cu", 100, 100, 140, 122),
+             part_pads("ANT1", [("1", 134, 103, "ANT_FEED", 0.8, 1.2), ("2", 138, 103, "", 0.8, 1.2)]),
+             part_pads("C9", [("1", 134, 105.4, "ANT_FEED", 0.5, 0.5), ("2", 133, 105.4, "GND", 0.5, 0.5)]),
+             track("LED_K", 124, 104, 139, 104, 0.25, layer="B.Cu")]
+    if feed:
+        items += [track("ANT_FEED", 134, 103, 134, 110, 0.3), track("ANT_FEED", 134, 110, 126, 110, 0.3)]
+    return items

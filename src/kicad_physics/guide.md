@@ -208,6 +208,20 @@ keep to them. No rule is written for a spacing at or below the project's largest
 clearance, because a custom rule would loosen that; the check measures those gaps all the same.
 This is not a safety standard's creepage: mains and touchable parts need the product's standard.
 
+## Declaring a keep-out
+
+A `[[keepout]]` table names an area that must hold no copper on any layer: `around = "ANT1"` with
+`margin_mm` (the box round that part's pads, widened), or `box = [x0, y0, x1, y1]`, or `area =
+"NAME"` for the outline of a rule area with that name in the board. Take the area from the part's
+data sheet, not from the rule area somebody drew. `allow_nets` and `allow_parts` name what belongs
+inside (an antenna's feed, its matching parts); the pads of the `around` part never count.
+`kicad-physics keepout BOARD.kicad_pcb` lists the copper inside by layer and net, and for each clear
+layer how near its nearest copper is.
+
+Copper inside is fixed in KiCad, not here: draw or widen a rule area on every copper layer over the
+same outline, refill the zones, move the tracks, save, and run it again. Do not allow a net to make
+a row go away unless that copper is meant to be there.
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -231,6 +245,8 @@ key changes meaning or goes away.
 | `impedance[]` | one entry per line: `name`, `status` (`ok`, `over`, `error` with `detail`), `kind` (`single`, `pair`), `nets`, `target_ohm`, `tolerance_pct`, `ohm` (of the cross-section most of it has; differential for a pair; null with no plane), `low_ohm`, `high_ohm`, `length_mm`, `off_mm` and `allowed_mm` (with a target), `no_plane_mm`, `at_holes_mm` (track ends in the clearance round the line's own vias, not judged), `vias`, `delay_ps`, `net_mm`, `skew_mm` and `skew_ps` (a pair), `fit` (`row`, `width_mm`: the width that would meet the target there), `rows[]` (`n`, `layer`, `planes[]` (`layer`, `net`, `side`, `mm`), `width_mm`, `gap_mm` (null where a pair runs apart), `pour_mm`, `length_mm`, `ohm`, `er_eff`, `ps_mm`, `off_pct`, `on_target`), `notes[]`, `plot` |
 | `impedance_since` | per line `change` (`same`, `moved`, `new`) with `was_ohm` and `was_status` |
 | `clearance` | `status` (`ok`, `under`, `error` with `detail`), `standard`, `nets[]` (`net`, `volts`, `status`, `under`: places too close and not accepted, `looked_mm`: how far round its copper was searched, `closest`: the place with the least room to spare, with `to`, `volts`, `layer`, `rule`, `mm`, `need_mm`, `between`, `x`, `y`), `findings[]` (`n`, `a` and `b`: the two nets, an empty name for copper with no net, `volts` between them, `layer`, `rule`: the column of the table, `mm`, `need_mm`, `margin_mm`, `between`: what the two pieces are, `x`, `y`, `same_part`, `accepted`), `listed`, `accepted`, `settings` (`coated`, `conformal`, `altitude_m`, `rules_above_mm`, `rules_from`), `rules` (the text of `clearance.kicad_dru`), `notes[]`, `plot` |
+| `keepouts[]` | per keep-out: `name`, `status` (`ok`, `over`, `error` with `detail`), `what` (the area in words), `around`, `box` (`x0`, `y0`, `x1`, `y1`), `area_mm2`, `copper_mm2` (inside, summed over the layers), `max_mm2`, `allowed` (`nets`, `parts`), `layers[]` (`layer`, `copper_mm2`, `copper[]`: `net`, `mm2`, `what`, the most copper first; `nearest_mm`: on a clear layer, how far outside the area its nearest copper is, when within 20 mm), `notes[]`, `plot` |
+| `keepouts_since` | per keep-out `change` (`same`, `moved`, `new`) with `was_copper_mm2` and `was_status` |
 | `clearance_since` | `new[]` and `gone[]`: places too close now and not in the record before, and the other way round, by `a`, `b`, `layer` and `rule` |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
@@ -274,6 +290,9 @@ voltages you gave. It is as right as those voltages are. It does not judge spaci
 laminate, slots, the board's edge or the parts' bodies, it takes a via as covered like a track, and
 it is not a safety standard's creepage and clearance.
 
+A keep-out result says what copper lies in an area and nothing about what it does there. Copper
+drawn inside a footprint is not read, so a printed antenna's own shape is not in it.
+
 No result here has been checked on a bench for your board: compare layouts of the same loop or rail
 with it, and treat the absolute value as an estimate.
 
@@ -288,5 +307,6 @@ with it, and treat the absolute value as an estimate.
 
 0: every check passed. 1: a net is split, or a loop, a rail, a sense tap, a heat case or a line is
 open, in error or over its limit, or the return-path screen lists more than `max_listed`, or copper
-is closer than its voltage allows, or (`status`) a record is missing, failing or out of date. 2: the board, the sidecar file or the solver
+is closer than its voltage allows, or a keep-out has copper in it, or (`status`) a record is
+missing, failing or out of date. 2: the board, the sidecar file or the solver
 couldn't be used.

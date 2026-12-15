@@ -918,3 +918,68 @@ def clearance(board, copper, result, path):
                fontsize=8.5, labelcolor=INK2)
     fig.savefig(path, facecolor=SURFACE)
     return path
+
+
+@_styled
+def keepout(board, copper, result, drawn, path):
+    """Draw one keep-out: a panel per layer asked, cut to the area and its surroundings, with the copper
+    there, the copper the keep-out allows, and the copper that lies inside it. Returns the path."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from shapely.geometry import box
+
+    area, by_layer = drawn
+    x0, y0, x1, y1 = area.bounds
+    pad = max(2.0, 0.6 * max(x1 - x0, y1 - y0))
+    vx0, vx1, vy0, vy1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
+    view = box(vx0, vy0, vx1, vy1)
+    layers = [row["layer"] for row in result["layers"]]
+    fig, axes, down, left, ncol = _panels(len(layers), (vy1 - vy0) / (vx1 - vx0), head=1.0, foot=0.85)
+    rings = [area.exterior] if area.geom_type == "Polygon" else [g.exterior for g in area.geoms]
+    for k, layer in enumerate(layers):
+        ax = axes[k]
+        shapes = []
+        for net in copper.nets() + [""]:
+            lc = copper.layer(net, layer)
+            if not lc.union().is_empty and lc.union().intersects(view):
+                shapes.append(lc.union().intersection(view))
+            if len(lc.skel):
+                near = shapely.dwithin(lc.skel, view, lc.r)
+                shapes += [s.buffer(r, quad_segs=8) if r > 0 else s for s, r in zip(lc.skel[near], lc.r[near])]
+        shapes = [s for s in shapes if s.geom_type in ("Polygon", "MultiPolygon") and not s.is_empty]
+        _draw(ax, view, facecolor=BOARD, zorder=0)
+        if shapes:
+            _draw(ax, clean(shapely.unary_union(shapes)).intersection(view), facecolor=OTHER_NETS, alpha=0.55, zorder=1)
+        inside, allowed = by_layer[layer]
+        if not allowed.is_empty:
+            _draw(ax, clean(allowed), facecolor=NET_COLOURS[0], zorder=2)
+        if not inside.is_empty:
+            _draw(ax, clean(inside), facecolor=CRITICAL, zorder=3)
+        for ring in rings:
+            xs, ys = ring.xy
+            ax.plot(xs, ys, color=INK, linewidth=1.1, linestyle=(0, (4, 2.5)), zorder=4)
+        for pts in board.edge:
+            ax.plot([q[0] for q in pts], [q[1] for q in pts], color=INK2, linewidth=0.7, zorder=4)
+        ax.set_xlim(vx0, vx1)
+        ax.set_ylim(vy1, vy0)                       # y runs down, as in KiCad
+        row = result["layers"][k]
+        _frame(ax, f"{layer}: " + (f"{row['copper_mm2']:.2f} mm² inside" if row["copper"] else "clear"),
+               ylabel=k % ncol == 0)
+    bad = result["status"] != "ok"
+    fig.text(left, down(0.32), result["name"], fontsize=13, color=INK, weight="bold", va="center")
+    sub = fig.text(left, down(0.64), f"{result['what']}     " + (f"{result['copper_mm2']:.2f} mm² of copper inside, over all layers" if
+                   result["copper_mm2"] else "no copper inside on any layer asked"), fontsize=10.5, color=INK, va="center")
+    fig.canvas.draw()
+    right = sub.get_window_extent().x1 / fig.bbox.width
+    fig.text(right + 0.012, down(0.64), "✗ copper inside" if bad else "✓ clear", fontsize=10, weight="bold", color=SURFACE,
+             va="center", bbox=dict(boxstyle="round,pad=0.3", facecolor=CRITICAL if bad else GOOD, edgecolor="none"))
+    keys = [Line2D([], [], color=INK, linewidth=1.1, linestyle=(0, (4, 2.5)), label="the keep-out"),
+            Patch(facecolor=OTHER_NETS, alpha=0.55, label="copper")]
+    if any(not a.is_empty for _, a in by_layer.values()):
+        keys.append(Patch(facecolor=NET_COLOURS[0], label="allowed inside"))
+    if result["copper_mm2"]:
+        keys.append(Patch(facecolor=CRITICAL, label="copper inside the keep-out"))
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left - 0.005, 0.0), ncol=len(keys), frameon=False,
+               fontsize=8.5, labelcolor=INK2)
+    fig.savefig(path, facecolor=SURFACE)
+    return path
