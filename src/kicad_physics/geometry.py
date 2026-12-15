@@ -138,6 +138,10 @@ class Copper:
     def nets(self):
         return sorted({net for net, _ in self._by if net})
 
+    def has(self, layer):
+        """Is there any copper on this layer?"""
+        return any(k[1] == layer and any(v) for k, v in self._by.items())
+
     def layer(self, net, layer):
         k = (net, layer)
         if k not in self._layers:

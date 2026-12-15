@@ -12,11 +12,12 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString, Point
 
-from .geometry import TOUCH, touching
+from .geometry import TOUCH, clean, touching
 
 MIN_SEG = 0.02          # mm; shorter pieces of track become plain shorts
 MIN_BRIDGE = 0.05       # mm; the narrowest bar used to bridge a neck in a pour
 EDGE = 1e-6             # mm; see _mesh
+PROBE = 1e-6            # mm; how far inside a cell its faces are looked at (see _Cells)
 
 
 def _clamp(v):
@@ -78,8 +79,9 @@ class _Groups:
 class Network:
     """Nodes, bars and shorts for some nets of a board."""
 
-    def __init__(self, board, box, mesh):
-        self.b, self.box, self.mesh = board, box, mesh
+    def __init__(self, board, box, mesh, sheet=False, terminals=()):
+        self.b, self.box, self.mesh, self.sheet = board, box, mesh, sheet
+        self.terminals = {id(p) for p in terminals}
         self.nodes = {}             # key -> index
         self.keys = []              # index -> (net, layer, x, y)
         self.segs = []              # (i, j, w, h, nw): a bar from node i to node j, nw filaments across
@@ -91,6 +93,7 @@ class Network:
         self.bridges = 0            # necks in pours bridged because the grid missed them
         self.rescues = 0            # pads, vias and tracks joined to a pour the grid did not reach
         self.exact = _Groups()      # what the exact shapes say is joined, pours cut at the box
+        self.span = {}              # bar -> the mm of it that is not under a pad (sheet networks only)
 
     def node(self, net, layer, x, y, own=None):
         """The node at (x, y). Nodes within 0.1 um are one node, unless `own` keeps them apart: a track's
@@ -105,20 +108,22 @@ class Network:
         return self.keys[i][2], self.keys[i][3]
 
     def seg(self, i, j, w, h, nw=1):
+        """A bar from node i to node j. Returns its index in segs, or None where it became a short."""
         if i == j:
-            return
+            return None
         (xa, ya), (xb, yb) = self.xy(i), self.xy(j)
         if self.keys[i][1] == self.keys[j][1] and math.hypot(xa - xb, ya - yb) < MIN_SEG:
             self.equiv.append((i, j))               # too short to matter, and FastHenry trips on slivers
-            return
+            return None
         k = (i, j) if i < j else (j, i)
         if k in self._bar:                           # two bars in the same place upset the solver: keep the wider
             m = self._bar[k]
             if w > self.segs[m][2]:
                 self.segs[m] = (i, j, w, h, nw)
-            return
+            return m
         self._bar[k] = len(self.segs)
         self.segs.append((i, j, w, h, nw))
+        return self._bar[k]
 
     def groups(self):
         """root(i): the connected piece of the network node i is in."""
@@ -140,10 +145,16 @@ class Network:
         return self.exact.root(id(pa)) == self.exact.root(id(pb))
 
 
-def build(board, copper, nets, box, mesh):
+def build(board, copper, nets, box, mesh, sheet=False, terminals=()):
     """The network of `nets`. Tracks, vias and pads are taken board-wide; pours are meshed inside
-    `box` (x0, y0, x1, y1) on a grid of `mesh` mm, because the grid is what costs solve time."""
-    n = Network(board, box, mesh)
+    `box` (x0, y0, x1, y1) on a grid of `mesh` mm, because the grid is what costs solve time.
+
+    With `sheet`, the network is made for a resistance solve instead (see _sheet and _Cells): on each
+    layer the tracks, the pours and the pads and via lands on them are one sheet of copper, cut into
+    grid cells exactly, so that every square of copper counts once. The pads in `terminals` are where
+    current enters and leaves: each is one node. A via or a plated hole takes its current from the sheet
+    at the wall of its hole."""
+    n = Network(board, box, mesh, sheet, terminals)
     pads = [p for p in board.all_pads() if p.net in nets]
     for p in pads:
         for layer in p.layers:
@@ -235,6 +246,10 @@ def _layer(n, lc, net, layer):
                 q = shapely.shortest_line(lc.skel[k], pieces[pi]).coords[0]
                 enters[k].append(_clamp(((q[0] - t.x1) * dx + (q[1] - t.y1) * dy) / ln2))
 
+    if n.sheet:                                      # a resistance solve takes all of it as one sheet instead
+        _sheet(n, lc, pieces, on_piece, net, layer, th, item_node)
+        return
+
     # ---- tracks: a bar between each pair of neighbouring cuts
     tnodes = []
     for k, t in enumerate(lc.tracks):
@@ -285,6 +300,249 @@ def _layer(n, lc, net, layer):
         else:                                        # the grid has no node under it: reach for the nearest one
             w = min(o.w, o.h) if k < nt + npd else o.size
             _to_mesh(n, piece, ids, xs, ys, me, min(w, mesh), th, net, layer, rescue=True)
+
+
+def _sheet(n, lc, pieces, on_piece, net, layer, th, item_node):
+    """The copper of one net on one layer for a resistance solve: the pours and the tracks, and the pads
+    and via lands lying on them, merged into one sheet and cut into grid cells. Merging is what counts
+    every square of copper once: a track drawn inside a pour, or over another track, adds nothing."""
+    nt, npd = len(lc.tracks), len(lc.pads)
+    shape = {}
+
+    def shape_of(k):
+        if k not in shape:
+            shape[k] = lc.skel[k].buffer(lc.r[k], quad_segs=8) if lc.r[k] > 0 else lc.skel[k]
+        return shape[k]
+
+    def group(shapes):
+        out = [g for g in _polygons(clean(shapely.unary_union(shapes))) if g.area > 1e-6]
+        arr = np.array(out + [None], dtype=object)[:-1]
+        return out, (touching(arr, np.zeros(len(out)), lc.skel, lc.r) if out and len(lc.items) else [])
+    if nt:
+        pieces, on_piece = group(pieces + [shape_of(k) for k in range(nt) if lc.r[k] > 0])
+    lands = [shape_of(k) for k in sorted({int(k) for _, k in on_piece if int(k) >= nt})]
+    if lands:
+        pieces, on_piece = group(pieces + lands)
+    first = len(n.segs)
+    grids = [_Cells(n, g, pi, net, layer, th) for pi, g in enumerate(pieces)]
+    last = len(n.segs)
+
+    # ---- where current gets into and out of the sheet
+    # A terminal pad is one node: the part's lead and its solder short the copper under it, so the cells under
+    # it are the pad. A via, or the plated hole of any other pad, takes its current where the sheet meets the
+    # wall of the hole, so the cells there are the via. Any other pad is just copper, and part of the sheet.
+    under, contact, well = {}, {}, {}                # cell node -> its pad or via; that one's shape; see below
+    for pi, k in on_piece:
+        pi, k = int(pi), int(k)
+        if k < nt:
+            continue                                 # a track is part of the sheet already
+        o, grid = lc.items[k], grids[pi]
+        terminal = k < nt + npd and id(o) in n.terminals
+        hole = not terminal and 0 < o.drill < (o.size if k >= nt + npd else min(o.w, o.h))
+        if not terminal and not hole:                # a pad with no current of its own: tied on for the record
+            cell = grid.at(Point(o.x, o.y), shape_of(k))
+            if cell is not None:
+                n.equiv.append((item_node(k), cell))
+            continue
+        if hole and o.drill / 2 < 0.7072 * n.mesh:   # a hole too small to be sure of a cell centre: see below
+            cell = grid.at(Point(o.x, o.y))
+            if cell is not None:
+                well[cell] = o
+                under[cell] = k
+                n.equiv.append((item_node(k), cell))
+            continue
+        if k not in contact:
+            contact[k] = Point(o.x, o.y).buffer(o.drill / 2, quad_segs=8) if hole else shape_of(k)
+        cells = grid.under(contact[k]) or grid.over(contact[k])
+        if cells:
+            under.update((i, k) for i in cells)
+        else:                                        # it only touches this piece: join it where it does
+            cell = grid.at(Point(o.x, o.y), shape_of(k))
+            cells = [] if cell is None else [cell]
+        n.equiv += [(item_node(k), i) for i in cells]
+
+    # ---- a bar that leaves a pad or a hole is only as long as the copper outside it
+    for s in range(first, last) if under else ():
+        i, j = n.segs[s][:2]
+        ki, kj = under.get(i), under.get(j)
+        if ki == kj:
+            continue                                 # both free, or both under one pad
+        if i in well or j in well:
+            # The cell a small hole is in is the via. Current closes in on a hole from all round, so each of the
+            # cell's four bars stands for a quarter turn of copper between the wall of the hole and the next cell's
+            # centre, ln(r / r_hole) / (pi / 2) squares of it: the well model of reservoir simulation (Peaceman
+            # 1978), with the hole where it is in the cell and not at its middle.
+            via, other, pad = (well[i], j, kj) if i in well else (well[j], i, ki)
+            x, y = n.xy(other)
+            reach = math.hypot(x - via.x, y - via.y)
+            span = 2 * n.mesh / math.pi * math.log(max(reach, via.drill / 2) / (via.drill / 2))
+            if pad in contact:                       # a terminal pad right beside the hole: the copper between the two
+                span = min(span, contact[pad].distance(Point(via.x, via.y)) - via.drill / 2)
+            n.span[s] = max(span, 1e-3)
+            continue
+        line = LineString([n.xy(i), n.xy(j)])
+        for k in (ki, kj):
+            if k is not None:
+                line = line.difference(contact[k])
+        n.span[s] = max(line.length, 1e-3)
+
+
+class _Cells:
+    """One piece of sheet copper cut into the cells of the grid.
+
+    Cell (r, c) is the square of side `mesh` centred on (c * mesh, r * mesh). Each bit of the piece that
+    lies in a cell is a node, and two bits in neighbouring cells are joined by a bar as wide as the copper
+    that crosses the face between them. A cell the piece fills is the common case and costs nothing. The
+    cells on the piece's edge are cut exactly, so a slanted edge carries what a straight one does, a neck or
+    a web between holes that is narrower than the grid carries what its copper can, and a slot of any
+    width stays open: the two sides of it are two bits, even inside one cell."""
+
+    def __init__(self, n, piece, pi, net, layer, th):
+        m = self.m = n.mesh
+        x0, y0, x1, y1 = piece.bounds
+        self.c0, self.r0 = math.floor(x0 / m + 0.5), math.floor(y0 / m + 0.5)
+        nc, nr = math.floor(x1 / m + 0.5) - self.c0 + 1, math.floor(y1 / m + 0.5) - self.r0 + 1
+        X, Y = np.meshgrid((self.c0 + np.arange(nc)) * m, (self.r0 + np.arange(nr)) * m)
+        shapely.prepare(piece)
+        boxes = shapely.box(X - m / 2, Y - m / 2, X + m / 2, Y + m / 2)
+        full = shapely.contains_properly(piece, boxes)
+        self.node = -np.ones((nr, nc), dtype=int)   # the node of each cell the piece fills
+        for r, c in zip(*np.nonzero(full)):
+            self.node[r, c] = n.node(net, layer, float(X[r, c]), float(Y[r, c]), own="cell")
+        self.bits = {}                               # (r, c) of a cut cell -> [(node, its copper, its faces)]
+
+        pr, pc = np.nonzero(shapely.intersects(piece, boxes) & ~full)
+        if len(pr):
+            tiles = np.array(_tiles(piece, m) + [None], dtype=object)[:-1]
+            e = 1e-7
+            inner = shapely.box(X[pr, pc] - m / 2 + e, Y[pr, pc] - m / 2 + e, X[pr, pc] + m / 2 - e, Y[pr, pc] + m / 2 - e)
+            i, j = shapely.STRtree(tiles).query(inner, predicate="intersects")
+            parts, idx = shapely.get_parts(shapely.intersection(tiles[j], boxes[pr[i], pc[i]]), return_index=True)
+            keep = (shapely.get_type_id(parts) == 3) & (shapely.area(parts) > 1e-10)
+            parts, cell = parts[keep], i[idx[keep]]
+            cx, cy = X[pr[cell], pc[cell]], Y[pr[cell], pc[cell]]
+            faces = [[[], [], [], []] for _ in parts]       # per bit: the copper along its left, right, lower, upper face
+            h = m / 2 - PROBE
+            for side, (ax, ay, bx, by) in enumerate(((-h, -m, -h, m), (h, -m, h, m), (-m, -h, m, -h), (-m, h, m, h))):
+                lines = shapely.linestrings(np.stack([np.stack([cx + ax, cy + ay], 1), np.stack([cx + bx, cy + by], 1)], 1))
+                got, own = shapely.get_parts(shapely.intersection(parts, lines), return_index=True)
+                ok = (shapely.get_type_id(got) == 1) & ~shapely.is_empty(got)    # a bit that misses the face
+                                                                              # gives an empty line: no copper
+                b = shapely.bounds(got[ok])
+                lo, hi = (b[:, 1], b[:, 3]) if side < 2 else (b[:, 0], b[:, 2])
+                for o, a_, b_ in zip(own[ok], lo, hi):
+                    faces[o][side].append((float(a_), float(b_)))
+            for k, (g, ci) in enumerate(zip(parts, cell)):
+                r, c = int(pr[ci]), int(pc[ci])
+                node = n.node(net, layer, float(X[r, c]), float(Y[r, c]), own=("cell", pi, k))
+                self.bits.setdefault((r, c), []).append((node, g, faces[k]))
+
+        # ---- bars: a whole grid step wide between two full cells, and as wide as the shared copper elsewhere
+        for a, (dr, dc) in ((full[:, :-1] & full[:, 1:], (0, 1)), (full[:-1, :] & full[1:, :], (1, 0))):
+            ra, ca = np.nonzero(a)
+            for i, j in zip(self.node[ra, ca], self.node[ra + dr, ca + dc]):
+                n.seg(int(i), int(j), m, th)
+        for (r, c), bits in self.bits.items():
+            for side, (dr, dc) in enumerate(((0, -1), (0, 1), (-1, 0), (1, 0))):
+                r2, c2 = r + dr, c + dc
+                if not (0 <= r2 < nr and 0 <= c2 < nc):
+                    continue
+                if full[r2, c2]:
+                    for node, _, f in bits:
+                        w = sum(hi - lo for lo, hi in f[side])
+                        if w > PROBE:
+                            n.seg(node, int(self.node[r2, c2]), w, th)
+                elif side in (1, 3):                 # two cut cells: each pair of them once
+                    for node, _, f in bits:
+                        for node2, _, f2 in self.bits.get((r2, c2), ()):
+                            w = sum(max(0.0, min(h1, h2) - max(l1, l2)) for l1, h1 in f[side] for l2, h2 in f2[side ^ 1])
+                            if w > PROBE:
+                                n.seg(node, node2, w, th)
+
+    def _near(self, r, c):
+        nr, nc = self.node.shape
+        for dr, dc in ((0, 0), (0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            r2, c2 = r + dr, c + dc
+            if 0 <= r2 < nr and 0 <= c2 < nc:
+                if self.node[r2, c2] >= 0:
+                    m = self.m
+                    x, y = (c2 + self.c0) * m, (r2 + self.r0) * m
+                    yield int(self.node[r2, c2]), shapely.box(x - m / 2, y - m / 2, x + m / 2, y + m / 2)
+                for node, g, _ in self.bits.get((r2, c2), ()):
+                    yield node, g
+
+    def at(self, pt, shape=None):
+        """The node of the copper at point `pt`: the bit of this piece that is nearest to it (or, given
+        `shape`, to that), looking no further than the cells around the point's own."""
+        r, c = round(pt.y / self.m) - self.r0, round(pt.x / self.m) - self.c0
+        best, found = self.m, None
+        for node, g in self._near(r, c):
+            d = g.distance(shape if shape is not None else pt)
+            if d < best:
+                best, found = d, node
+                if d == 0:
+                    break
+        return found
+
+    def over(self, shape):
+        """The nodes of the bits of copper that `shape` overlaps."""
+        m = self.m
+        nr, nc = self.node.shape
+        x0, y0, x1, y1 = shape.bounds
+        out = []
+        for r in range(max(0, math.floor(y0 / m + 0.5) - self.r0), min(nr - 1, math.floor(y1 / m + 0.5) - self.r0) + 1):
+            for c in range(max(0, math.floor(x0 / m + 0.5) - self.c0), min(nc - 1, math.floor(x1 / m + 0.5) - self.c0) + 1):
+                if self.node[r, c] >= 0:
+                    x, y = (c + self.c0) * m, (r + self.r0) * m
+                    if shapely.box(x - m / 2, y - m / 2, x + m / 2, y + m / 2).intersection(shape).area > 0:
+                        out.append(int(self.node[r, c]))
+                else:
+                    out += [node for node, g, _ in self.bits.get((r, c), ()) if g.intersection(shape).area > 0]
+        return out
+
+    def under(self, shape):
+        """The nodes of the cells whose centres lie under `shape`."""
+        m = self.m
+        nr, nc = self.node.shape
+        x0, y0, x1, y1 = shape.bounds
+        ca, cb = max(0, math.ceil(x0 / m) - self.c0), min(nc - 1, math.floor(x1 / m) - self.c0)
+        ra, rb = max(0, math.ceil(y0 / m) - self.r0), min(nr - 1, math.floor(y1 / m) - self.r0)
+        if ca > cb or ra > rb:
+            return []
+        cs, rs = np.meshgrid(np.arange(ca, cb + 1), np.arange(ra, rb + 1))
+        ok = shapely.contains_xy(shape, (cs + self.c0) * m, (rs + self.r0) * m)
+        out = []
+        for r, c in zip(rs[ok].tolist(), cs[ok].tolist()):
+            if self.node[r, c] >= 0:
+                out.append(int(self.node[r, c]))
+            else:
+                out += [node for node, g, _ in self.bits.get((r, c), ()) if g.intersects(shape)]
+        return out
+
+
+def _tiles(g, step, most=160):
+    """`g` cut along cell boundaries into pieces of at most `most` corners, so that cutting one cell out
+    of it is quick however large the pour is."""
+    out, todo = [], [g]
+    while todo:
+        q = todo.pop()
+        if q.is_empty:
+            continue
+        x0, y0, x1, y1 = q.bounds
+        halves = None
+        if shapely.get_num_coordinates(q) > most:
+            for across_x in (x1 - x0 >= y1 - y0, x1 - x0 < y1 - y0):
+                lo, hi = (x0, x1) if across_x else (y0, y1)
+                cut = (math.floor((lo + hi) / 2 / step) + 0.5) * step
+                if lo + 1e-9 < cut < hi - 1e-9:
+                    halves = (((x0 - 1, y0 - 1, cut, y1 + 1), (cut, y0 - 1, x1 + 1, y1 + 1)) if across_x else
+                              ((x0 - 1, y0 - 1, x1 + 1, cut), (x0 - 1, cut, x1 + 1, y1 + 1)))
+                    break
+        if halves is None:
+            out += _polygons(q)
+        else:
+            todo += [q.intersection(shapely.box(*h)) for h in halves]
+    return out
 
 
 def _straighten(lc):

@@ -46,14 +46,32 @@ def build(dest=None):
     return dest / "fasthenry"
 
 
-def solve(text, freq, binary=None, keep=None, timeout=1800):
-    """Returns (R ohm, L henry) seen at the model's port at `freq`."""
+def _currents(folder):
+    """The filament currents FastHenry wrote with `-d grids`: a line per filament in Jreal.mat and
+    Jimag.mat, its start in m and the real or imaginary part of its current density in A/m2."""
+    import numpy as np
+    try:
+        re_j, im_j = (np.loadtxt(folder / name, ndmin=2) for name in ("Jreal.mat", "Jimag.mat"))
+    except (OSError, ValueError):
+        return None
+    if re_j.shape != im_j.shape or re_j.shape[1] != 6:
+        return None
+    return re_j[:, :3] * 1e3, (re_j[:, 3:] + 1j * im_j[:, 3:]) * 1e-6
+
+
+def solve(text, freq, binary=None, keep=None, timeout=1800, currents=False):
+    """Returns (R ohm, L henry) seen at the model's port at `freq`.
+
+    With currents=True a third item: what FastHenry found in each filament with one volt across the
+    port, as (points, density): where each filament starts, in mm, n x 3, and its complex current
+    density, in A/mm2, n x 3, in the order FastHenry holds them. None when this fasthenry wrote none."""
     exe = find_binary(binary)
     tmp = Path(tempfile.mkdtemp(prefix="loop-inductance-"))
     try:
         (tmp / "loop.inp").write_text(text)
         try:
-            r = subprocess.run([exe, "loop.inp"], cwd=tmp, capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run([exe] + (["-d", "grids"] if currents else []) + ["loop.inp"], cwd=tmp,
+                               capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise SolverError(f"fasthenry ran over {timeout} s; use a coarser mesh or a smaller margin") from None
         zc = tmp / "Zc.mat"
@@ -68,6 +86,8 @@ def solve(text, freq, binary=None, keep=None, timeout=1800):
         if not m:
             raise SolverError("no impedance in fasthenry's Zc.mat")
         re_z, im_z = float(m[-1][0]), float(m[-1][1])
-        return re_z, im_z / (2 * math.pi * freq)
+        if not currents:
+            return re_z, im_z / (2 * math.pi * freq)
+        return re_z, im_z / (2 * math.pi * freq), _currents(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

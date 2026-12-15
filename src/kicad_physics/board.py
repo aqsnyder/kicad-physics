@@ -84,6 +84,15 @@ class Fill:
 
 
 @dataclass
+class Area:
+    """A rule area (keep-out) drawn in the board or inside a footprint."""
+    name: str
+    layers: tuple
+    pts: list               # [(x, y), ...] outline
+    ref: str = ""           # the part whose footprint holds it, if one does
+
+
+@dataclass
 class Board:
     path: Path
     copper: list            # copper layer names, top to bottom
@@ -94,7 +103,9 @@ class Board:
     vias: list = field(default_factory=list)
     fills: list = field(default_factory=list)
     stack: list = field(default_factory=list)     # [{name, type, thickness, material, epsilon_r}], top to bottom
+    mask: dict = field(default_factory=dict)      # outer copper layer -> (solder mask mm, its epsilon_r or None)
     edge: list = field(default_factory=list)      # board outline as polylines [[(x, y), ...], ...], for drawings
+    areas: list = field(default_factory=list)     # the rule areas (keep-outs) drawn in KiCad
     notes: list = field(default_factory=list)     # what the reader left out or assumed
     version: str = ""                             # the file's format version and the KiCad that wrote it
 
@@ -240,13 +251,15 @@ def load(path):
     # ---- layer stack
     copper = [l[1] for l in find(root, "layers")[1:] if isinstance(l, list) and len(l) > 2 and str(l[1]).endswith(".Cu")]
     total = _f(find(root, "general") or [], "thickness", default=1.6)
-    z, t, layers = {}, {}, []
+    z, t, layers, mask = {}, {}, [], {}
     stack = find(find(root, "setup") or [], "stackup")
     if stack is not None:
         zc, seen = 0.0, False
         for l in findall(stack, "layer"):
             th = _f(l, "thickness")
             name = str(l[1])
+            if name in ("F.Mask", "B.Mask") and th > 0:
+                mask[name[0] + ".Cu"] = (th, _f(l, "epsilon_r") or None)
             if name in copper:
                 z[name], t[name] = -(zc + th / 2), th or 0.035
                 seen = True
@@ -260,7 +273,7 @@ def load(path):
         for i, name in enumerate(copper):
             z[name] = -total * i / max(1, len(copper) - 1)
             t[name] = 0.035
-    b = Board(path, copper, z, t, stack=layers,
+    b = Board(path, copper, z, t, stack=layers, mask=mask if layers else {},
               version=f"{val(root, 'version', '?')} (KiCad {val(root, 'generator_version', '?')})")
     if not layers:
         b.notes.append(f"the board has no stackup saved in it: copper layers are spread evenly over "
@@ -348,15 +361,29 @@ def load(path):
     # ---- filled pours
     for zn in findall(root, "zone"):
         name = val(zn, "net_name")
-        net = str(name) if name is not None else net_of(zn)
-        if not net:
-            continue
+        net = str(name) if name is not None else net_of(zn)      # a pour with no net is copper all the same
         for fpoly in findall(zn, "filled_polygon"):
             pts = [(float(p[1]), float(p[2])) for p in findall(find(fpoly, "pts"), "xy")]
             if len(pts) >= 3:
                 b.fills.append(Fill(net, str(val(fpoly, "layer")), pts, uuid=uuid(zn)))
 
+    # ---- rule areas, the board's own and those inside footprints (saved in board coordinates too)
+    def add_areas(node, ref=""):
+        for zn in findall(node, "zone"):
+            poly = find(zn, "polygon")
+            if find(zn, "keepout") is None or poly is None:
+                continue
+            pts = _outline(find(poly, "pts") or [])
+            if len(pts) >= 3:
+                b.areas.append(Area(str(val(zn, "name", "")), cu_layers(zn), pts, ref))
+
+    add_areas(root)
+    for fp in findall(root, "footprint"):
+        ref = next((str(q[2]) for q in findall(fp, "property") if str(q[1]) == "Reference"), "")
+        add_areas(fp, ref)
+
     # ---- copper drawn as graphics: a filled shape is a pour, an outline or a line is a track
+    loose = 0
     for g in root:
         if not (isinstance(g, list) and g and str(g[0]).startswith("gr_")):
             continue
@@ -372,8 +399,7 @@ def load(path):
             continue
         net, w = net_of(g), _stroke(g)
         if not net:
-            skip("copper graphics with no net")
-            continue
+            loose += 1
         for layer in ls:
             if closed and _filled(g) and len(pts) >= 3:
                 b.fills.append(Fill(net, layer, pts, kind="graphic", grow=w / 2, uuid=uuid(g)))
@@ -384,4 +410,7 @@ def load(path):
 
     for reason, n in sorted(skipped.items()):
         b.notes.append(f"not read: {n} {reason}")
+    if loose:
+        b.notes.append(f"{loose} copper graphics with no net: read as copper that belongs to no net, so "
+                       f"{'it joins' if loose == 1 else 'they join'} nothing")
     return b

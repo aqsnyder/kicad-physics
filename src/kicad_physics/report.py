@@ -148,10 +148,12 @@ class Record:
     def __init__(self, folder):
         self.dir = Path(folder)
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.saved = set()
 
     def save(self, name, data):
         """Write a file into the record (text or bytes). Returns its path."""
         p = self.dir / name
+        self.saved.add(p)
         p.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(data, bytes):
             p.write_bytes(data)
@@ -160,7 +162,13 @@ class Record:
         return p
 
     def write(self, title, blocks, summary):
-        """Write summary.json, report.md and report.html. Returns the path of report.html."""
+        """Write summary.json, report.md and report.html, and clear out the figures and inputs an earlier
+        record left here that this one does not have (a loop or rail since renamed or removed). Returns the
+        path of report.html."""
+        shown = {self.dir / b[1] for b in blocks if b[0] == "img"}
+        for old in [*self.dir.glob("*.png"), *(self.dir / "inputs").glob("*")]:
+            if old.is_file() and old not in shown and old not in self.saved:
+                old.unlink()
         self.save("summary.json", json.dumps(summary, indent=1, ensure_ascii=False) + "\n")
         self.save("report.md", _md(title, blocks))
         return self.save("report.html", _html(title, blocks, self.dir))
