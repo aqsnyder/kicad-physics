@@ -33,7 +33,7 @@ from pathlib import Path
 from . import __version__, board as kboard, report
 from .checks import clearance, coupling, impedance, keepout, loop, rail, returns, selftest, sense, thermal
 from .geometry import Copper
-from .solvers import fasthenry
+from .solvers import fasthenry, peec
 
 PROG = "kicad-physics"
 
@@ -129,15 +129,23 @@ def do_loops(run):
     if not loops:
         raise UsageError(f"{run.cpath} lists no loops" + (" matching --loop" if only else ""))
     binary = fasthenry.find_binary(getattr(a, "fasthenry", None))
+    check = getattr(a, "cross_check", False)
+    if check and peec.version() is None:
+        raise UsageError("--cross-check needs PyPEEC: `pip install pypeec` (the solver alone: "
+                         "`pip install --no-deps pypeec scilogger scisave joblib`)")
     if not b.fills:
         print("note: the board has no filled pours saved in it; only tracks and vias are modelled", file=sys.stderr)
     prepared = [loop.prepare(b, lp, cfg, run.copper) for lp in loops]
     coupled = [coupling.prepare(b, cp, cfg, run.copper) for cp in pairs]
     keep = getattr(a, "keep", None)
     with ThreadPoolExecutor(max(1, getattr(a, "jobs", 2))) as ex:      # the solver runs are what take the time
-        done = [ex.submit(loop.solve, *rm, binary=binary, keep=keep) for rm in prepared]
+        done = [ex.submit(loop.solve, *rm, binary=binary, keep=keep, widen=rm[0].pop("widen")) for rm in prepared]
         done += [ex.submit(coupling.solve, *rm, binary=binary, keep=keep) for rm in coupled]
         solved = [f.result() for f in done]
+        if check:                                     # the same loops again, by the other solver
+            voxel = [lp.get("voxel_mm", cfg.get("voxel_mm")) for lp in loops]
+            list(ex.map(lambda k: loop.cross_check(b, solved[k], prepared[k][1], run.copper, voxel[k]),
+                        range(len(prepared))))
     results, couplings = solved[:len(prepared)], solved[len(prepared):]
     print(loop.table(results))
     if couplings:
@@ -151,6 +159,8 @@ def do_loops(run):
         print("\n" + "\n".join(loop.since_lines(moved, results, couplings)))
     note = (f"FastHenry (binary SHA-256 `{report.sha256(binary)[:16]}…`; `kicad-physics fasthenry` builds it from "
             f"{fasthenry.REPO} at commit {fasthenry.REV})")
+    if check:
+        note += f", checked with PyPEEC {peec.version()}"
     folder = run.folder("loops", part=bool(only))
     page = loop.write_record(folder, b, run.copper, run.cpath, prepared, run.prov, note, moved,
                              coupled) if folder else None
@@ -532,6 +542,9 @@ def parser():
         p.add_argument("--keep", metavar="DIR", help="keep each loop's FastHenry input in DIR")
         p.add_argument("--fasthenry", help="path to the fasthenry binary (or set FASTHENRY, or put it on PATH)")
         p.add_argument("--jobs", type=int, default=2, help="loops solved at once (default 2)")
+        p.add_argument("--cross-check", action="store_true",
+                       help="solve each loop again with PyPEEC, on voxels of the copper, and say how far apart the "
+                            "two solvers are (needs `pip install pypeec`)")
 
     def rail_option(p):
         p.add_argument("--rail", action="append", help="only rails whose name contains this text (repeatable)")

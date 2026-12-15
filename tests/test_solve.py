@@ -8,7 +8,8 @@ from kicad_physics import board, cli
 from kicad_physics.checks import loop as model
 from kicad_physics.solvers import fasthenry
 
-from boards import rectangle_loop, slanted_loop, trace_over_pinched_plane, trace_over_plane
+from boards import (rectangle_loop, slanted_loop, trace_over_pinched_plane, trace_over_plane,
+                    track_out_and_back)
 
 try:
     fasthenry.find_binary()
@@ -217,3 +218,26 @@ def test_a_switching_edge_that_cannot_be_read_is_an_error(tmp_path, capsys, line
     (tmp_path / "t.physics.toml").write_text(SIDECAR + lines)
     assert cli.main(["loops", str(tmp_path / "t.kicad_pcb"), "--no-record"]) == 1
     assert "ERROR" in (out := capsys.readouterr().out) and says in out
+
+
+def test_a_box_that_cuts_off_the_return_is_widened_until_it_settles(tmp_path):
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(track_out_and_back(reach=8.0))
+    b = board.load(p)
+    lp = {"name": "out", "port": "P1:1-2", "path": ["J1:2-1"], "margin": 3.0, "mesh": 0.5}
+    tight = model.run(b, dict(lp, margin_check=False), {"freq": 1e7})
+    wide = model.run(b, lp, {"freq": 1e7})
+    assert tight["status"] == wide["status"] == "ok"
+    assert tight["margin_mm"] == 3.0 and "margin_check" not in tight
+    assert wide["margin_mm"] > 3.0                    # the pour under the far end of the track is in the box now
+    assert wide["L_nH"] < 0.9 * tight["L_nH"]
+    assert abs(wide["margin_check"]["moved_pct"]) <= model.WIDEN_PCT
+    assert any("taken out from 3 to" in n for n in wide["notes"])
+
+
+def test_a_loop_that_settles_at_once_keeps_its_box(tmp_path):
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(rectangle_loop())
+    r = model.run(board.load(p), {"port": "P1:1-2", "path": ["J1:2-1"], "freq": 1e4}, {})
+    assert r["margin_mm"] == 4.0 and abs(r["margin_check"]["moved_pct"]) <= model.WIDEN_PCT
+    assert not any("taken out" in n for n in r["notes"])

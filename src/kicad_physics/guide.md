@@ -31,6 +31,11 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
   closes the loop. `neck(s) ... bridged with a single bar` and `connection(s) to a pour ... modelled as
   a single bar` mean the number rests on an approximation there. Set a smaller `mesh` for that loop
   and run it again; if the inductance moves by more than a few percent, keep the smaller mesh.
+  Every loop is also solved again in a box further out (`margin_check`), because a box that cuts off
+  the return current spreading in a pour raises the inductance. Where it moves by more than 5 %, the
+  wider box is kept and checked in turn, and the note `the box was taken out from A to B mm` names
+  the `margin` to write on the loop so later runs, and the couplings that use it, start there.
+  `still moves` means it never settled: set a larger `margin` yourself.
 - **Read the notes on each rail.** Every rail is solved twice, on its grid and on one twice as
   coarse, and `mesh_check.moved_pct` says how far the drop moved. A note `the drop moves N % between
   ...` means the copper has detail the grid does not settle (a neck, the end of a slot, a short narrow
@@ -91,6 +96,17 @@ little to a slow amplifier that filters it, and a lot to a comparator or a fast 
 move the loops apart, shrink either loop, or give the input its own return so they share no copper;
 the study record's figure shows both loops and the nets they share. A coupling runs with `loops` and
 `all`; `--loop TEXT` keeps it only when both its loops are in the run.
+
+## Checking a loop with a second solver
+
+`kicad-physics loops --cross-check` solves each loop again with PyPEEC, a voxel solver that shares
+nothing with FastHenry but the board reader (`pip install pypeec`, or `pip install
+"kicad-physics[peec]"`). Its answer is `cross_check.L_nH` with `apart_pct`, the difference from
+FastHenry; a note fires above 10 %. On the textbook boards the two agree within about 1 %. Use it
+on a loop whose number a decision rests on, or one whose notes name an approximation: two methods
+that agree are worth more than one. It is slow: the voxels are `voxel_mm` on a side (0.1 by
+default; set it per loop or for the file), and a loop over a large pour can take minutes and a few
+GB. A coarser voxel is quicker; a track narrower than about three voxels is not resolved.
 
 ## Naming a rail
 
@@ -258,7 +274,7 @@ key changes meaning or goes away.
 | `sidecar.sha256` | the sidecar file it was made from |
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
 | `selftest.notes[]` | what the reader did not read |
-| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `plot`, `model` |
+| `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `margin_check` (`margin_mm`, `L_nH`, `moved_pct`: the solve in the wider box), `cross_check` with `--cross-check` (`solver`, `L_nH`, `R_mOhm`, `apart_pct`, `voxel_mm`, `voxels`, `grid`, `notes[]`, or `error`), `plot`, `model` |
 | `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V`, and with `edge_ns` and `switch_kHz` what the loop radiates by itself at 3 m: `field_dBuV_m`, `field_uV_m` (rms, the most any harmonic radiates) and `field_from_MHz` (where that level is reached) |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |
 | `rails[].fault` | when a fault is declared: `A`, `ms`, `at`, `start_C`, `max_C`, `end_C` (the hottest it gets, 1083 when it melts), `melts`, `melts_after_ms`, and `copper` and `via` (the hardest-worked of each: where, `A_mm2`, `end_C`, `melts_after_ms`) |

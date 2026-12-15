@@ -74,7 +74,7 @@ rails, the heat check its cases, the impedance check its lines, the clearance ch
 
 ```toml
 freq = 10e6      # Hz the loops are solved at (default 10 MHz)
-margin = 4.0     # mm of pour meshed around each loop's pads (default 4)
+margin = 4.0     # mm of pour meshed around each loop's pads (default 4; widened where it matters)
 mesh = 0.5       # mm pour grid (default 0.5)
 
 [[loop]]
@@ -343,6 +343,45 @@ reported open because of the grid:
 
 Each of these is written into the result as a note, so you can see when a number rests on one. A finer
 `mesh` for that loop models a neck or a thermal spoke better than a single bar does.
+
+Then the box itself is checked. The return current of a loop over a plane spreads out under the loop's
+tracks, beyond its pads, and a box that cuts it off raises the inductance. So every loop is solved a second
+time with the box taken half as far out again, and at least 3 mm further (`margin_check` in the result
+gives that margin, its inductance and how far it moved). Where the inductance moves by more than 5 %,
+the wider box becomes the loop's model and is checked in turn, up to three times, and a note names the
+margin to write on the loop. Write it: a coupling uses each loop's margin as written, and a later run
+starts there instead of solving the narrow box again.
+The check costs a second solve, on a bigger model; `margin_check = false` (for one loop, or at the top
+of the file) leaves it out once you know the margin a loop needs.
+
+### Checked by a second solver
+
+`--cross-check` solves each loop again with [PyPEEC](https://github.com/otvam/pypeec), a PEEC solver
+from Dartmouth College (MPL-2.0), and puts its answer beside FastHenry's:
+
+```
+| Loop | L (nH) | PyPEEC (nH) | Limit (nH) | R (mΩ) | Area (mm²) | Result |
+|---|---|---|---|---|---|---|
+| big | 51.6 | 51.5 (-0.1 %) | – | 98 | 200.0 | measured |
+```
+
+The two share nothing but the board. FastHenry gets bars and a grid of filaments over the pours; PyPEEC
+gets every voxel whose centre lies in the copper as drawn, in the same box, with each part as a bar
+of voxels standing just off its pads. Where they agree, neither the model nor the solver is likely to
+be wrong; a note says when they are more than 10 % apart. A few percent between them is the voxels
+rounding the copper's edges: `voxel_mm` (default 0.1, at the top of the file or per loop) sets their
+size. It is slow on a big loop on a multilayer board, minutes where FastHenry takes seconds: the
+voxels fill the box through every layer between the loop's top and bottom copper, at the thickness of
+the thinnest copper.
+
+PyPEEC is not installed with kicad-physics: `pip install pypeec`, or for the solver alone, without its
+viewers, `pip install --no-deps pypeec` then `pip install scilogger scisave joblib`.
+
+| Case | FastHenry | PyPEEC at 0.1 mm |
+|---|---|---|
+| 20 × 10 mm rectangle of 0.3 mm track | 51.6 nH | 51.6 nH |
+| 20 mm of 0.3 mm track, 1 mm over a pour | 14.0 nH | 14.2 nH |
+| The same track with the return 5 mm away on the same layer | 37.8 nH | 37.9 nH |
 
 ### Checked against
 
@@ -1150,6 +1189,7 @@ only when a key changes meaning or goes away.
 | `--keep DIR` | `loops`, `all`: keep each loop's FastHenry input in DIR |
 | `--fasthenry PATH` | `loops`, `all`: the solver binary |
 | `--jobs N` | `loops`, `all`: loops solved at once (default 2) |
+| `--cross-check` | `loops`, `all`: solve each loop again with PyPEEC and show how far apart the two are |
 
 A run narrowed with `--loop`, `--rail`, `--case` or `--line` prints its result and leaves the board's
 study record as it is, so that record always covers every loop, rail, case and line; with `--out DIR`

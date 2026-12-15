@@ -38,6 +38,7 @@ class Model:
     net: dict = None        # the bars as written, for reading the solver's currents back (see enclosed_area)
     ports: tuple = (0,)     # which of `pads` are ports: more than one in a model of two loops
     boxes: list = None      # the boxes the pours are meshed in, when there are several
+    inputs: dict = None     # what build() was given, to build the loop again in a wider box
 
 
 def parse_step(s):
@@ -211,7 +212,8 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
     notes += n.notes + _rescue_note(n)
     text, cnt, length, net = _write(board, n, [pads], box[:2], freq,
                                     f"{board.path.name}, port {port}, path {' '.join(path)}")
-    return Model(text, cnt, nets, box, length, margin, mesh, pads, notes, net)
+    inputs = dict(board=board, port=port, path=path, freq=freq, mesh=mesh, copper=copper)
+    return Model(text, cnt, nets, box, length, margin, mesh, pads, notes, net, inputs=inputs)
 
 
 def build_pair(board, first, second, freq=1e7, margin=4.0, mesh=0.5, copper=None):
@@ -447,7 +449,8 @@ def prepare(b, lp, cfg, copper=None):
     Returns (result so far, Model or None)."""
     freq = float(lp.get("freq", cfg.get("freq", 1e7)))
     res = {"name": lp.get("name", lp.get("port", "?")), "port": lp.get("port"), "path": lp.get("path", []),
-           "freq_Hz": freq, "max_nH": lp.get("max_nH")}
+           "freq_Hz": freq, "max_nH": lp.get("max_nH"),
+           "widen": bool(lp.get("margin_check", cfg.get("margin_check", True)))}
     try:
         sw = edge_inputs(lp)
     except ValueError as e:
@@ -468,13 +471,49 @@ def prepare(b, lp, cfg, copper=None):
     return res, m
 
 
-def solve(res, m, binary=None, keep=None):
-    """Solve a prepared loop and finish its result."""
+WIDEN_PCT = 5           # a loop that moves by more than this when its box is widened is solved wider
+WIDENINGS = 3           # at most this many times
+
+
+def wider(margin):
+    """The margin a loop's box is checked at: half as far again, and at least 3 mm further."""
+    return margin + max(margin / 2, 3.0)
+
+
+def solve(res, m, binary=None, keep=None, widen=True):
+    """Solve a prepared loop and finish its result.
+
+    With `widen`, the loop is solved again in a box further out (`margin_check`, see wider()). The return current
+    of a loop over a plane spreads beyond the loop's own pads, and a box that cuts it off raises the
+    inductance. Where the loop moves by more than WIDEN_PCT, the wider box is used and checked in turn,
+    up to WIDENINGS times. The model `m` is then the wider one."""
     from ..solvers import fasthenry
     if m is None:
         return res
     kp = Path(keep) / (slug(res["name"]) + ".inp") if keep else None
     r, l, flow = fasthenry.solve(m.text, res["freq_Hz"], binary, keep=kp, currents=True)
+    if widen and m.inputs:
+        first = m.margin
+        for k in range(WIDENINGS + 1):
+            m2 = build(**m.inputs, margin=wider(m.margin))
+            r2, l2, flow2 = fasthenry.solve(m2.text, res["freq_Hz"], binary, currents=True)
+            moved = 100 * (l2 - l) / l
+            res["margin_check"] = {"margin_mm": m2.margin, "L_nH": round(float(l2) * 1e9, 2),
+                                  "moved_pct": round(float(moved), 1)}
+            if abs(moved) <= WIDEN_PCT or k == WIDENINGS:
+                break
+            vars(m).update(vars(m2))                  # the wider box is the loop's model from here on
+            r, l, flow = r2, l2, flow2
+        if m.margin != first:
+            m.notes.append(f"the inductance moved by more than {WIDEN_PCT} % when the box the pours are meshed in was "
+                           f"widened, so the box was taken out from {first:g} to {m.margin:g} mm round the loop's pads: "
+                           f"set margin = {m.margin:g} on this loop to start there (a coupling uses the loop's margin)")
+        if abs(res["margin_check"]["moved_pct"]) > WIDEN_PCT:
+            m.notes.append(f"the inductance still moves {res['margin_check']['moved_pct']:+.0f} % with the box at "
+                           f"{res['margin_check']['margin_mm']:g} mm: set a larger margin for this loop")
+        res.update(filaments=m.filaments, margin_mm=m.margin, mesh_mm=m.mesh, notes=m.notes)
+        if kp:
+            kp.write_text(m.text)
     res.update(L_nH=round(l * 1e9, 2), R_mOhm=round(r * 1e3, 1))
     try:
         if flow is None:
@@ -504,9 +543,38 @@ def solve(res, m, binary=None, keep=None):
     return res
 
 
+APART_PCT = 10          # the two solvers are apart, worth a note, beyond this
+
+
+def cross_check(b, res, m, copper, voxel=None):
+    """Solve a solved loop again with PyPEEC, on voxels of the copper, and say how far its inductance
+    lands from FastHenry's: `cross_check` in the result, and a note when they are more than APART_PCT
+    apart or PyPEEC could not solve it."""
+    from ..solvers import peec
+    if m is None or "L_nH" not in res:
+        return res
+    dx = float(voxel if voxel is not None else peec.VOXEL)
+    try:
+        g, names, terminals, notes = peec.model(b, copper, m.nets, m.pads, m.region, dx)
+        r, l, n = peec.solve(b, g, names, terminals, res["freq_Hz"])
+    except peec.PeecError as e:
+        res["cross_check"] = {"solver": f"PyPEEC {peec.version()}", "voxel_mm": dx, "error": str(e)}
+        res["notes"].append(f"PyPEEC could not check the inductance: {e}")
+        return res
+    l_nh = round(l * 1e9, 2)
+    apart = round(100 * (l_nh - res["L_nH"]) / res["L_nH"], 1) if res["L_nH"] else None
+    res["cross_check"] = {"solver": f"PyPEEC {peec.version()}", "L_nH": l_nh, "R_mOhm": round(r * 1e3, 1),
+                          "apart_pct": apart, "voxel_mm": dx, "voxels": n, "grid": [g.nx, g.ny, g.nz], "notes": notes}
+    if apart is not None and abs(apart) > APART_PCT:
+        res["notes"].append(f"PyPEEC on {dx:g} mm voxels gives {l_nh:.1f} nH, {apart:+.0f} % from FastHenry: run it "
+                            f"again with a smaller voxel_mm and a smaller mesh, and trust the one that moves less")
+    return res
+
+
 def run(b, lp, cfg, binary=None, keep=None, copper=None):
     """Build and solve one [[loop]] table. Returns its result as a dict."""
-    return solve(*prepare(b, lp, cfg, copper), binary=binary, keep=keep)
+    res, m = prepare(b, lp, cfg, copper)
+    return solve(res, m, binary=binary, keep=keep, widen=res.pop("widen"))
 
 
 def _num(v, fmt="{:.1f}"):
@@ -514,19 +582,26 @@ def _num(v, fmt="{:.1f}"):
 
 
 def head(results):
-    """The columns of the loops table: the switching ones only when a loop gives its current."""
+    """The columns of the loops table: the switching ones only when a loop gives its current, PyPEEC's
+    only when it checked them."""
     edge = any("switching" in r for r in results)
-    return ["Loop", "L (nH)", "Limit (nH)", "R (mΩ)", "Area (mm²)"] + (
+    check = any("cross_check" in r for r in results)
+    return ["Loop", "L (nH)"] + (["PyPEEC (nH)"] if check else []) + ["Limit (nH)", "R (mΩ)", "Area (mm²)"] + (
         ["Overshoot (V)", "Limit (V)", "Ring (MHz)"] if edge else []) + ["Result"]
 
 
 def rows(results):
     edge = any("switching" in r for r in results)
+    check = any("cross_check" in r for r in results)
     out = []
     for r in results:
         sw = r.get("switching", {})
-        cells = [r["name"], _num(r.get("L_nH")), _num(r.get("max_nH"), "{:g}"), _num(r.get("R_mOhm"), "{:.0f}"),
-                 _num(r.get("area_mm2"))]
+        cells = [r["name"], _num(r.get("L_nH"))]
+        if check:
+            cc = r.get("cross_check", {})
+            cells.append(_num(cc.get("L_nH")) + (f" ({cc['apart_pct']:+.1f} %)" if cc.get("apart_pct") is not None
+                                                 else " (failed)" if "error" in cc else ""))
+        cells += [_num(r.get("max_nH"), "{:g}"), _num(r.get("R_mOhm"), "{:.0f}"), _num(r.get("area_mm2"))]
         if edge:
             cells += [_num(sw.get("overshoot_V")), _num(r.get("max_overshoot_V"), "{:g}"),
                       _num(sw.get("ring_MHz"), "{:.0f}")]
@@ -594,6 +669,18 @@ def edge_rows(r):
                     + (f" (limit {float(lim):g} dBµV/m)" if lim is not None else "")
                     + f": the most any harmonic from {sw['field_from_MHz']:.0f} MHz up radiates"])
     return out
+
+
+def check_row(r):
+    """PyPEEC's answer for the loop, as a row for its table of facts."""
+    cc = r.get("cross_check")
+    if not cc:
+        return []
+    if "error" in cc:
+        return [["Checked with " + cc["solver"], f"not solved: {cc['error']}"]]
+    return [["Checked with " + cc["solver"],
+             f"{cc['L_nH']:.1f} nH, {cc['R_mOhm']:.0f} mΩ on {cc['voxel_mm']:g} mm voxels ({cc['voxels']:,} of them): "
+             + (f"{cc['apart_pct']:+.1f} % from FastHenry" if cc.get("apart_pct") is not None else "")]]
 
 
 def area_row(r):
@@ -709,6 +796,11 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, mo
                     "the tracks, vias and poured copper between the parts are solved as they are drawn in the board "
                     "file. Package and capacitor inductance come on top."),
               ("table", head(results), [c[:-1] + [c[-1].split(":")[0]] for c in rows(results)])]
+    if any("cross_check" in r for r in results):
+        blocks.append(("p", "Each loop was solved twice: by FastHenry, on bars of copper and a grid of filaments over "
+                            "the pours, and by PyPEEC, on voxels of the copper as drawn. The two share nothing but the "
+                            "board, so where they agree neither the model nor the solver is likely to be wrong. A few "
+                            "percent between them is the voxels' rounding of the copper's edges."))
     if any("switching" in r for r in results):
         blocks.append(("p", "Overshoot is how far the switch node rises above its rail when the switch turns the "
                             "loop's current off, and the ring is the loop against the capacitance of that node. "
@@ -761,9 +853,10 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, mo
             ["Solved at", f"{r['freq_Hz'] / 1e6:g} MHz"],
             ["Pours meshed", f"on a {m.mesh:g} mm grid, in a box {m.margin:g} mm around the loop's pads "
                              f"({x1 - x0:.1f} x {y1 - y0:.1f} mm)"],
-            ["Model", f"{m.filaments} filaments, kept as `inputs/{stem}.inp`"]] + area_row(r) + edge_rows(r)))
-        if m.notes:
-            blocks.append(("list", m.notes))
+            ["Model", f"{m.filaments} filaments, kept as `inputs/{stem}.inp`"]] + check_row(r) + area_row(r)
+            + edge_rows(r)))
+        if r.get("notes"):
+            blocks.append(("list", r["notes"]))
     for k, (r, m) in enumerate(pairs, 1):
         blocks.append(("h", f"Coupling: {r['name']}"))
         if m is None or "M_nH" not in r:
