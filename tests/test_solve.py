@@ -1,4 +1,5 @@
 """Physics checks against textbook values. Skipped where fasthenry isn't installed."""
+import json
 import math
 
 import pytest
@@ -7,7 +8,7 @@ from kicad_physics import board, cli
 from kicad_physics.checks import loop as model
 from kicad_physics.solvers import fasthenry
 
-from boards import rectangle_loop, trace_over_plane
+from boards import rectangle_loop, slanted_loop, trace_over_pinched_plane, trace_over_plane
 
 try:
     fasthenry.find_binary()
@@ -43,6 +44,20 @@ def test_trace_over_a_pour_is_a_microstrip(tmp_path):
     assert no_plane > 1.5 * with_plane
 
 
+def test_a_pinched_plane_adds_inductance(tmp_path):
+    _, whole = solve(tmp_path, trace_over_pinched_plane(pinched=False), "P1:1-2", ["J1:2-1"], 1e7, mesh=0.5)
+    _, pinched = solve(tmp_path, trace_over_pinched_plane(), "P1:1-2", ["J1:2-1"], 1e7, mesh=0.5)
+    assert 1.1 * whole < pinched < 3 * whole          # the return current has to squeeze through the neck
+
+
+def test_a_side_drawn_in_pieces_solves_like_one_segment(tmp_path):
+    # the pieces differ in direction by a few microradians: FastHenry takes filaments as parallel only
+    # below 0.3 urad, and its formula for the rest blows up when they touch end to end
+    _, one = solve(tmp_path, slanted_loop(pieces=1), "P1:1-2", ["J1:2-1"], 1e6)
+    _, three = solve(tmp_path, slanted_loop(pieces=3), "P1:1-2", ["J1:2-1"], 1e6)
+    assert three == pytest.approx(one, rel=0.01)
+
+
 def test_cli_fails_over_the_limit(tmp_path, capsys):
     (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
     (tmp_path / "t.physics.toml").write_text(
@@ -61,3 +76,33 @@ def test_the_old_command_and_sidecar_name_still_work(tmp_path, capsys):
     assert cli.legacy_loops_main([str(tmp_path / "t.kicad_pcb")]) == 0
     err = capsys.readouterr().err
     assert "kicad-physics loops" in err and "t.physics.toml" in err
+
+
+SIDECAR = 'freq = 1e6\n[[loop]]\nname = "big loop"\nport = "P1:1-2"\npath = ["J1:2-1"]\nmax_nH = 100\n'
+
+
+def test_all_runs_every_check_and_writes_the_study_records(tmp_path, capsys):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR)
+    assert cli.main(["all", str(tmp_path / "t.kicad_pcb")]) == 0
+    out = capsys.readouterr().out
+    assert "2 read as one piece of copper" in out and "| big loop |" in out
+    folder = tmp_path / "t.physics"
+    assert (folder / "selftest" / "report.html").exists()
+    summary = json.loads((folder / "loops" / "summary.json").read_text())
+    (loop,) = summary["loops"]
+    assert summary["status"] == "ok" and 40 < loop["L_nH"] < 80 and "FastHenry" in summary["solver"]
+    assert summary["sidecar"]["file"] == "t.physics.toml" and len(summary["board"]["sha256"]) == 64
+    assert (folder / "loops" / loop["plot"]).stat().st_size > 1000
+    assert (folder / "loops" / loop["model"]).read_text().startswith("* kicad-physics loop")
+    assert (folder / "loops" / "inputs" / "t.physics.toml").read_text() == SIDECAR
+    html = (folder / "loops" / "report.html").read_text()
+    assert "data:image/png;base64," in html and "big loop" in html and "<script" not in html
+    assert "| big loop |" in (folder / "loops" / "report.md").read_text()
+
+
+def test_all_fails_when_a_check_fails(tmp_path):
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(SIDECAR.replace("100", "5"))
+    assert cli.main(["all", str(tmp_path / "t.kicad_pcb"), "--no-record"]) == 1
+    assert not (tmp_path / "t.physics").exists()
