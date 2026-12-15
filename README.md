@@ -12,7 +12,7 @@ Eight checks are in this version:
 | Check | Command | What it tells you |
 |---|---|---|
 | Reader self-test | `kicad-physics selftest` | Whether the tool sees every net on the board as one piece of copper. Run it first: every other check trusts the copper it finds. |
-| Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry, and the area its current encloses. Say what switches in a loop and it adds the overshoot, the ring frequency and what the loop radiates by itself, so the loops can be ranked. |
+| Loop inductance | `kicad-physics loops` | The inductance, in nH, of each switching loop you name, solved from the tracks, vias and pours with FastHenry, and the area its current encloses. Say what switches in a loop and it adds the overshoot, the ring frequency and what the loop radiates by itself, so the loops can be ranked. Name two loops as a pair and it gives the coupling between them: how many mV a switching edge puts across a sensitive input. |
 | DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. Also whether the copper outlasts the fuse in a fault, and what the copper adds to a current-sense reading. |
 | Heat | `kicad-physics thermal` | For each case you describe (what each part gives off, the air around the board): the temperature of the copper on every layer, the hottest point, and each part's pads and junction. Metal-core boards included. |
 | Return paths | `kicad-physics returns` | Where a track's return current cannot follow it: tracks that cross a split or a gap in the plane next to them or run off its edge, and layer changes with nothing close by to take the return across. |
@@ -256,6 +256,67 @@ For scale, the limits for equipment in the home (CISPR 32 and FCC part 15, class
 3 m from 30 MHz; check the standard that applies to the product for its own figures. `max_dBuV_m`
 is a limit of your own for one loop, to hold a layout to what it reached.
 
+### Coupling between two loops
+
+A loop that switches puts part of its edge across every loop near it. To see how much reaches a
+sensitive input (a sensor's high-impedance node, an amplifier's input, a reference), name the input as
+a loop of its own and the two in a `[[coupling]]` table:
+
+```toml
+[[loop]]
+name = "sensor input: U5, R12"
+port = "U5:3-2"                 # the amplifier's two inputs
+path = ["R12:1-2"]
+
+[[coupling]]
+name = "EPD boost into the sensor input"
+from = "EPD boost: Q2, D1, VGH cap C14"     # the loop whose current switches, a [[loop]] by its name
+to = "sensor input: U5, R12"                # the loop that picks it up
+max_mV = 5                                  # optional: a limit on the voltage at the victim's port
+# max_nH = 0.5                              # optional: a limit on M
+# freq = 10e6                               # default: the `from` loop's
+```
+
+Both loops go into one FastHenry model, each opened at its own port, and the solver gives the
+impedance between the two ports. The `[[loop]]` tables are solved by themselves as well.
+
+| Reported | It is | From |
+|---|---|---|
+| M | the mutual inductance: the voltage at the victim's port for each ampere per second the aggressor's current changes by, with nothing drawn at that port. It comes through the field and through any copper the loops share | the copper |
+| k | M / √(L₁ L₂): 1 would be two loops that are one | the copper |
+| Shared R | the resistance of the copper both loops' currents go through, at `freq` | the copper |
+| At the victim | M × I / edge plus I × shared R: the most the edge puts across the victim's port while it lasts | `current_A` and `edge_ns` of the `from` loop |
+
+```
+Coupling between loops:
+
+| Coupling | From | To | M (nH) | k | Shared R (mΩ) | At the victim (mV) | Limit | Result |
+|---|---|---|---|---|---|---|---|---|
+| EPD boost into the sensor input | EPD boost: Q2, D1, VGH cap C14 | sensor input: U5, R12 | 0.02 | 0.000896 | 0.000166 | 3.74 | 5 mV | ok |
+```
+
+Here a boost loop of 124 mm² switches 1.5 A in 8 ns, and an input loop of 20 mm² sits 25 mm away
+from it, centre to centre: 0.02 nH between them, so 3.7 mV across the input while the edge lasts.
+
+Each loop is closed in this model: its port's part is a bar from pad to pad like the others, and the
+port is opened where that bar meets the second pad. The switch carries the current, and the victim's
+input sees the field across it, so the part's own stretch belongs to both loops. That makes each
+loop's own inductance here a little higher than in the loops table.
+
+To shrink a coupling, move the loops apart (M falls with the cube of the distance once they are far
+apart against their size), shrink either loop's area, turn one so its area stands at right angles to
+the other's, or give the victim its own return so they share no copper. Read it with the victim's
+input in mind: an amplifier for a slow signal does not pass a spike of a few nanoseconds, but it can
+rectify it into an offset.
+
+What it leaves out: the victim's port is taken as open, so a low-impedance load across it sees less;
+there is no dielectric, so no coupling through the electric field (capacitance between the copper);
+and the parts are shorts, as in the loops themselves. The solver works out each column of the
+impedance matrix by itself and the field between loops far apart from its multipole expansion, which
+the check runs at order 4 (FastHenry's own default of 2 gave a coupling 10 % out between two loops
+20 mm apart). The two halves should then agree; where they differ by more than 2 % the result says
+so.
+
 ### What is modelled, and what isn't
 
 - **Tracks and arcs**: every one on the loop's nets, board-wide, cut where tracks, vias and pads meet.
@@ -296,6 +357,13 @@ Each of these is written into the result as a note, so you can see when a number
 | Area of the track over the pour, at 10 MHz | 20 × 1 mm standing between the layers | 20.0 mm² standing, 2.6 flat |
 | The same at 1 kHz, where the return spreads over the pour | the same standing | 20.0 mm² standing, 6.3 flat |
 | Area with the pour cut in two but for the neck | whole pour: 21.4 mm² | 42.6 mm² |
+
+| Coupling between two 20 × 10 mm rectangles of 0.3 mm track, side by side | Neumann's formula | Solved |
+|---|---|---|
+| 2 mm apart | 3.25 nH | 3.26 nH |
+| 5 mm apart | 1.34 nH | 1.34 nH |
+| 20 mm apart | 0.149 nH | 0.149 nH |
+| Two loops that share 10 mm of a 0.3 mm return track, at 10 kHz | 16.4 mΩ (its DC resistance) | 16.4 mΩ |
 
 These run as tests (`pytest`); they skip where `fasthenry` isn't installed. The overshoot formula is
 tested against the same circuit stepped through time, and the field against the harmonics of a
@@ -981,8 +1049,9 @@ tag-board.physics/
     inputs/          the sidecar file as it was
   loops/
     report.html  report.md  summary.json
-    loop1_EPD_boost__Q2__D1__VGH_cap_C14.png      one drawing per loop
-    inputs/          the sidecar file and the FastHenry input of each loop
+    loop1_EPD_boost__Q2__D1__VGH_cap_C14.png      one drawing per loop,
+                                                  and one per coupling
+    inputs/          the sidecar file and the FastHenry input of each loop and coupling
   rails/
     report.html  report.md  summary.json
     rail1_3V3__regulator_to_the_module_and_the_sensor.png      one drawing per rail,
@@ -1086,7 +1155,7 @@ A run narrowed with `--loop`, `--rail`, `--case` or `--line` prints its result a
 study record as it is, so that record always covers every loop, rail, case and line; with `--out DIR`
 the part is written there.
 
-Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap, a heat case or a line
+Exit code 0: every check passed. 1: a net is split, a loop, a coupling, a rail, a sense tap, a heat case or a line
 is open, in error or over its limit, the return-path screen lists more than `max_listed`, copper is
 closer than its voltage allows, a keep-out has copper in it, or for `status` a record is missing,
 failing or stale. 2: the board, the sidecar file or the solver couldn't

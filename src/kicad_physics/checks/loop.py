@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import shapely
+
 from .. import network
 from ..geometry import Copper
 
@@ -34,6 +36,8 @@ class Model:
     pads: list = field(default_factory=list)      # [(pad in, pad out)] per step, the port first
     notes: list = field(default_factory=list)
     net: dict = None        # the bars as written, for reading the solver's currents back (see enclosed_area)
+    ports: tuple = (0,)     # which of `pads` are ports: more than one in a model of two loops
+    boxes: list = None      # the boxes the pours are meshed in, when there are several
 
 
 def parse_step(s):
@@ -43,14 +47,13 @@ def parse_step(s):
     return m.groups()
 
 
-def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
-    """FastHenry model of the loop: `port` and each item of `path` are 'REF:PAD-PAD' steps, in the
-    order the current goes round. Returns a Model."""
-    copper = copper or Copper(board)
+def resolve(board, copper, port, path):
+    """The pads of a loop's steps, [(pad in, pad out)] with the port first, checked: each step ends on the
+    net the next one starts on, and copper joins them. Raises LoopError."""
     steps = [parse_step(port)] + [parse_step(s) for s in path]
     if len(steps) < 2:
         raise LoopError("a loop needs the port and at least one more part")
-    # resolve pads; pads that share a name resolve to the one nearest the previous step
+    # pads that share a name resolve to the one nearest the previous step
     pads, near = [], None
     for ref, a, c in steps:
         try:
@@ -60,32 +63,48 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
             raise LoopError(str(e.args[0])) from None
         pads.append((pa, pc))
         near = (pc.x, pc.y)
-    hops = [(pc, pads[(k + 1) % len(pads)][0]) for k, (_, pc) in enumerate(pads)]
-    for pc, nxt in hops:
+    for pc, nxt in hops_of(pads):
         if pc.net != nxt.net:
             raise LoopError(f"{pc.ref} pad {pc.name} is on {pc.net or 'no net'} but the next step starts at "
                             f"{nxt.ref} pad {nxt.name} on {nxt.net or 'no net'}: the steps don't form a loop")
-    nets = sorted({p.net for pr in pads for p in pr})
-    if "" in nets:
+    if "" in {p.net for pr in pads for p in pr}:
         raise LoopError("a pad in the loop has no net")
-    for pc, nxt in hops:                              # is there copper between each part and the next?
+    for pc, nxt in hops_of(pads):                     # is there copper between each part and the next?
         if not copper.joined(pc, nxt):
             raise LoopError(f"no copper on {pc.net} from {pc.ref} pad {pc.name} to {nxt.ref} pad {nxt.name}: the "
                             f"board's copper does not join them. Is the net routed, and are the pours filled and "
                             f"saved?")
+    return pads
+
+
+def hops_of(pads):
+    """Where the current goes from one part to the next: (pad it leaves, pad it enters)."""
+    return [(pc, pads[(k + 1) % len(pads)][0]) for k, (_, pc) in enumerate(pads)]
+
+
+def _pn(n, p):
+    return n.pad_node[(id(p), p.layers[0])]
+
+
+def _box(pads, margin):
     allp = [p for pr in pads for p in pr]
+    return (min(p.x for p in allp) - margin, min(p.y for p in allp) - margin,
+            max(p.x for p in allp) + margin, max(p.y for p in allp) + margin)
+
+
+def _lost(n, loops):
+    root = n.groups()
+    return [(pc, nxt) for pads in loops for pc, nxt in hops_of(pads) if root(_pn(n, pc)) != root(_pn(n, nxt))]
+
+
+def _network(board, copper, nets, pads, margin, mesh):
+    """The network of one loop: widen the box or refine the grid until it joins what the copper joins.
+    Returns (network, box, margin, mesh, notes)."""
     notes, margin0, mesh0 = [], margin, mesh
-
-    def pn(n, p):
-        return n.pad_node[(id(p), p.layers[0])]
-
-    # ---- build the network; widen the box or refine the grid until it joins what the copper joins
     while True:
-        box = (min(p.x for p in allp) - margin, min(p.y for p in allp) - margin,
-               max(p.x for p in allp) + margin, max(p.y for p in allp) + margin)
+        box = _box(pads, margin)
         n = network.build(board, copper, nets, box, mesh)
-        root = n.groups()
-        lost = [(pc, nxt) for pc, nxt in hops if root(pn(n, pc)) != root(pn(n, nxt))]
+        lost = _lost(n, [pads])
         if not lost:
             break
         pc, nxt = lost[0]
@@ -103,14 +122,30 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
     if mesh != mesh0:
         notes.append(f"mesh refined from {mesh0:g} to {mesh:g} mm: the copper that closes the loop is finer than "
                      f"the first grid")
-    notes += n.notes
-    if n.rescues:
-        notes.append(f"{n.rescues} pad or via connection(s) to a pour are narrower than the grid and are modelled "
-                     f"as a single bar each")
+    return n, box, margin, mesh, notes
 
-    # ---- the loop's parts: shorted pad to pad, except the port
+
+def _write(board, n, loops, origin, freq, title, closed=False):
+    """The FastHenry input for the network `n` with the parts of each loop in `loops` shorted pad to pad
+    but its port, which is opened as one external port each, in order. Returns (text, filaments, length,
+    net) where net is what enclosed_area needs for the first loop.
+
+    With `closed`, the port's part is a bar between its pads like the others, and the port is opened at
+    the end of that bar, where it meets its second pad: the loop is then the whole loop, the part's
+    straight line included. That is what coupling between two loops needs, because the switch carries
+    the current and the victim's input sees the field across it."""
     b = board
-    x0, y0 = box[0], box[1]
+    x0, y0 = origin
+    ports = []
+    for pads in loops:
+        pa, pc = pads[0]
+        i, j = _pn(n, pa), _pn(n, pc)
+        if closed:
+            end = n.node(pc.net, pc.layers[0], pc.x, pc.y, own=("port", id(pc)))
+            n.seg(i, end, max(0.2, min(pa.w, pa.h, pc.w, pc.h)), b.t[pa.layers[0]], 3)
+            i = end
+        ports.append((i, j))
+    root = n.groups()
     parent = {}
 
     def find(i):
@@ -119,20 +154,19 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
             i = parent[i]
         return i
     length = 0.0
-    for k, (pa, pc) in enumerate(pads):
-        length += math.hypot(pa.x - pc.x, pa.y - pc.y)
-        if k == 0:
-            continue
-        i, j = pn(n, pa), pn(n, pc)
-        n.seg(i, j, max(0.2, min(pa.w, pa.h, pc.w, pc.h)), b.t[pa.layers[0]], 3)
-        parent[find(i)] = find(j)
-    port_nodes = pn(n, pads[0][0]), pn(n, pads[0][1])
-    keep = find(port_nodes[0])
-    live = [i for i in range(len(n.keys)) if find(i) == keep]
+    for pads in loops:
+        for k, (pa, pc) in enumerate(pads):
+            length += math.hypot(pa.x - pc.x, pa.y - pc.y)
+            if k == 0:
+                continue
+            i, j = _pn(n, pa), _pn(n, pc)
+            n.seg(i, j, max(0.2, min(pa.w, pa.h, pc.w, pc.h)), b.t[pa.layers[0]], 3)
+            parent[find(i)] = find(j)
+    keep = {find(j) for _, j in ports}
+    live = [i for i in range(len(n.keys)) if find(i) in keep]
     name = {i: f"N{i}" for i in live}
 
-    out = [f"* kicad-physics loop: {board.path.name}, port {port}, path {' '.join(path)}",
-           ".units mm", f".default sigma={SIGMA_CU:g} nhinc=1 nwinc=1"]
+    out = [f"* kicad-physics loop: {title}", ".units mm", f".default sigma={SIGMA_CU:g} nhinc=1 nwinc=1"]
     for i in live:
         k = n.keys[i]
         out.append(f"{name[i]} x={k[2] - x0:.9f} y={k[3] - y0:.9f} z={b.z[k[1]]:.4f}")   # nm: see _straighten
@@ -152,12 +186,64 @@ def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
         if i in name and j in name and eroot(i) != eroot(j):
             eq[eroot(i)] = eroot(j)
             out.append(f".equiv {name[i]} {name[j]}")
-    out += [f".external {name[port_nodes[0]]} {name[port_nodes[1]]}",
-            f".freq fmin={freq:g} fmax={freq:g} ndec=1", ".end", ""]
+    out += [f".external {name[i]} {name[j]}" for i, j in ports]
+    out += [f".freq fmin={freq:g} fmax={freq:g} ndec=1", ".end", ""]
     net = {"xyz": {i: (n.keys[i][2] - x0, n.keys[i][3] - y0, b.z[n.keys[i][1]]) for i in live},
            "bars": [seg for seg in n.segs if seg[0] in name and seg[1] in name],
-           "equiv": [(i, j) for i, j in n.equiv if i in name and j in name], "port": port_nodes}
-    return Model("\n".join(out), cnt, nets, box, length, margin, mesh, pads, notes, net)
+           "equiv": [(i, j) for i, j in n.equiv if i in name and j in name], "port": ports[0]}
+    return "\n".join(out), cnt, length, net
+
+
+def _rescue_note(n):
+    if n.rescues:
+        return [f"{n.rescues} pad or via connection(s) to a pour are narrower than the grid and are modelled as a "
+                f"single bar each"]
+    return []
+
+
+def build(board, port, path, freq=1e7, margin=4.0, mesh=0.5, copper=None):
+    """FastHenry model of the loop: `port` and each item of `path` are 'REF:PAD-PAD' steps, in the
+    order the current goes round. Returns a Model."""
+    copper = copper or Copper(board)
+    pads = resolve(board, copper, port, path)
+    nets = sorted({p.net for pr in pads for p in pr})
+    n, box, margin, mesh, notes = _network(board, copper, nets, pads, margin, mesh)
+    notes += n.notes + _rescue_note(n)
+    text, cnt, length, net = _write(board, n, [pads], box[:2], freq,
+                                    f"{board.path.name}, port {port}, path {' '.join(path)}")
+    return Model(text, cnt, nets, box, length, margin, mesh, pads, notes, net)
+
+
+def build_pair(board, first, second, freq=1e7, margin=4.0, mesh=0.5, copper=None):
+    """One FastHenry model of two loops, each opened at its own port, for their mutual inductance.
+    `first` and `second` are (port, path, margin or None, mesh or None). Each loop is first built alone to
+    find the box and the grid it needs; the pair is then the copper of both loops' nets, with the pours
+    meshed in both boxes on the finer of the two grids. Returns a Model whose `pads` are the first loop's
+    steps then the second's, with `ports` saying where each loop starts."""
+    copper = copper or Copper(board)
+    loops, boxes, meshes, notes = [], [], [], []
+    for port, path, m, g in (first, second):
+        pads = resolve(board, copper, port, path)
+        nets = sorted({p.net for pr in pads for p in pr})
+        _, box, _, used, note = _network(board, copper, nets, pads, margin if m is None else m, mesh if g is None else g)
+        loops.append(pads)
+        boxes.append(box)
+        meshes.append(used)
+        notes += [f"{port}: {x}" for x in note]
+    nets = sorted({p.net for pads in loops for pr in pads for p in pr})
+    region = shapely.union(shapely.box(*boxes[0]), shapely.box(*boxes[1]))
+    n = network.build(board, copper, nets, region, min(meshes))
+    if _lost(n, loops):
+        pc, nxt = _lost(n, loops)[0]
+        raise LoopError(f"the model of the two loops together lost the copper on {pc.net} from {pc.ref} pad "
+                        f"{pc.name} to {nxt.ref} pad {nxt.name}, which each loop alone keeps: please report this "
+                        f"board as a bug")
+    notes += n.notes + _rescue_note(n)
+    x0, y0, x1, y1 = region.bounds
+    text, cnt, length, _ = _write(board, n, loops, (x0, y0), freq,
+                                  f"{board.path.name}, ports {first[0]} and {second[0]}", closed=True)
+    return Model(text, cnt, nets, (x0, y0, x1, y1), length, None, min(meshes), loops[0] + loops[1], notes, None,
+                 ports=(0, len(loops[0])), boxes=boxes)
 
 
 class NoCurrents(Exception):
@@ -547,9 +633,10 @@ def since(prev, results, board_sha):
             "loops": rows, "removed": sorted(n for n in old if n)}
 
 
-def since_lines(s, results):
-    """The `since` entry as lines of text."""
+def since_lines(s, results, couplings=()):
+    """The `since` entry as lines of text, the couplings' included."""
     from .. import report
+    from . import coupling
     if s is None:
         return []
     now = {r["name"]: r for r in results}
@@ -568,13 +655,31 @@ def since_lines(s, results):
                              f"{WORDS.get(row['was_status'], row['was_status'])}")
             out.append(f"{row['name']}: " + "; ".join(parts))
     out += [f"{name}: in that record, not in the sidecar file now" for name in s["removed"]]
+    out += coupling.since_lines(s, couplings)
     if not out:
-        return [f"No loop has moved since {report.since_head(s)}."]
+        return [f"No loop{' or coupling' if couplings else ''} has moved since {report.since_head(s)}."]
     return [f"Since {report.since_head(s)}:"] + [f"- {line}" for line in out]
 
 
-def headline(results):
+def headline(results, couplings=()):
     """One sentence for the top of the record."""
+    text = _headline(results)
+    if not couplings:
+        return text
+    n, bad = len(couplings), [c for c in couplings if c["status"] != "ok"]
+    if bad:
+        tail = f"{len(bad)} of {n} couplings are open, in error or over the limit" if n != 1 else \
+            "the coupling is open, in error or over its limit"
+    elif n == 1:
+        tail = "the coupling is within its limit" if any(c.get(k) is not None for c in couplings
+                                                         for k in ("max_nH", "max_mV")) else "the coupling is measured"
+    else:
+        tail = f"the {n} couplings are measured" + (", and within the limits set" if any(
+            c.get(k) is not None for c in couplings for k in ("max_nH", "max_mV")) else "")
+    return f"{text}; {tail}"
+
+
+def _headline(results):
     n = len(results)
     bad = [r for r in results if r["status"] != "ok"]
     lim = [r for r in results if limited(r)]
@@ -589,16 +694,17 @@ def headline(results):
     return f"All {n} loops are closed, and the {len(lim)} with a limit are within it"
 
 
-def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, moved=None):
-    """Write the study record of a run: `prepared` is [(result, Model or None)], solved; `moved` is what
-    since() returned. Returns the path of report.html."""
+def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, moved=None, pairs=()):
+    """Write the study record of a run: `prepared` is [(result, Model or None)], solved, and `pairs` the
+    same for the couplings; `moved` is what since() returned. Returns the path of report.html."""
     from .. import plot, report
+    from . import coupling
     rec = report.Record(folder)
     rec.save("inputs/" + Path(sidecar).name, Path(sidecar).read_text(encoding="utf-8"))
     results = [r for r, _ in prepared]
-    bad = [r for r in results if r["status"] != "ok"]
-    n = len(results)
-    blocks = [("status", not bad, headline(results)),
+    couplings = [r for r, _ in pairs]
+    bad = [r for r in results + couplings if r["status"] != "ok"]
+    blocks = [("status", not bad, headline(results, couplings)),
               ("p", "Loop inductance at the copper: each part in a loop is replaced by a short between its pads, and "
                     "the tracks, vias and poured copper between the parts are solved as they are drawn in the board "
                     "file. Package and capacitor inductance come on top."),
@@ -621,7 +727,18 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, mo
                          "peak above this level at the ring frequency, and a can or an enclosure takes some "
                          "away."),
                    ("table", RANKING, ranked)]
-    lines = since_lines(moved, results)
+    if couplings:
+        blocks += [("h", "Coupling between loops"),
+                   ("p", "How much of one loop's switching edge shows up across another loop's port. Both loops are "
+                         "solved in one model, each closed through its port's part and opened where that part meets "
+                         "its second pad. M is the voltage at the victim's port for each ampere per second the "
+                         "aggressor's current changes by, with nothing drawn at that port: it comes through the field "
+                         "and through any copper the two loops share. The shared resistance is that copper's, at the "
+                         "frequency solved. At the victim is M × dI/dt plus the current times the shared resistance, "
+                         "the most the edge puts across the victim's port while it lasts. k is M against the two "
+                         "loops' own inductances: 1 would be two loops that are one."),
+                   ("table", coupling.HEAD, [c[:-1] + [c[-1].split(":")[0]] for c in coupling.rows(couplings)])]
+    lines = since_lines(moved, results, couplings)
     if lines:
         blocks.append(("p", lines[0]))
         if len(lines) > 1:
@@ -647,11 +764,26 @@ def write_record(folder, board, copper, sidecar, prepared, prov, solver_note, mo
             ["Model", f"{m.filaments} filaments, kept as `inputs/{stem}.inp`"]] + area_row(r) + edge_rows(r)))
         if m.notes:
             blocks.append(("list", m.notes))
+    for k, (r, m) in enumerate(pairs, 1):
+        blocks.append(("h", f"Coupling: {r['name']}"))
+        if m is None or "M_nH" not in r:
+            blocks.append(("p", f"{r['status'].upper()}: {r.get('detail', 'not solved')}"))
+            continue
+        stem = f"coupling{k}_{slug(r['name'])[:48]}"
+        rec.save(f"inputs/{stem}.inp", m.text)
+        plot.loop(board, copper, m, r, rec.dir / f"{stem}.png")
+        r["plot"], r["model"] = f"{stem}.png", f"inputs/{stem}.inp"
+        blocks += [("img", f"{stem}.png", f"{r['name']}: the copper of the two loops on each layer"),
+                   ("table", ["", ""], coupling.facts(r, m))]
+        if m.notes:
+            blocks.append(("list", m.notes))
     blocks += [("h", "Where this came from"),
                ("table", ["", ""], [list(row) for row in report.provenance_rows(dict(prov, solvers=[solver_note]))])]
     if board.notes:
         blocks += [("h", "Reader notes"), ("list", board.notes)]
     summary = dict(prov, check="loops", solver=solver_note, status="ok" if not bad else "fail", loops=results)
+    if couplings:
+        summary["couplings"] = couplings
     if moved is not None:
         summary["loops_since"] = moved
     return rec.write(f"Loop inductance: {board.path.stem}", blocks, summary)

@@ -76,6 +76,22 @@ together; to shrink the second, bring the return closer under the track (a neare
 beside the pad). Report the field as a ranking of the loops and as what a change is worth (half the
 area is 6 dB), never as what the board will measure: cables and ringing are not in it.
 
+## Coupling two loops
+
+To ask how much of a switching edge reaches a sensitive input, name the input as a `[[loop]]` too
+(port: the input's two pins, or the part across them; path: the parts that close it, such as the
+resistor or capacitor at the input), then add a `[[coupling]]` table with `from` (the switching loop's
+name) and `to` (the input loop's name). Its result is `M_nH` (the mutual inductance), `k`,
+`shared_mOhm` (copper both loops' currents go through) and, when the `from` loop gives `current_A`
+and `edge_ns`, `switching.victim_mV`: M × I / edge plus I × shared R, the most the edge puts across
+the input while it lasts. `max_mV` and `max_nH` are limits on it.
+
+Compare it with the signal at that input, not with zero: a few mV of spike lasting nanoseconds means
+little to a slow amplifier that filters it, and a lot to a comparator or a fast ADC. To shrink it,
+move the loops apart, shrink either loop, or give the input its own return so they share no copper;
+the study record's figure shows both loops and the nets they share. A coupling runs with `loops` and
+`all`; `--loop TEXT` keeps it only when both its loops are in the run.
+
 ## Naming a rail
 
 A rail goes in `BOARD.physics.toml` as a `[[rail]]` table. It is the copper of one net, between the
@@ -256,6 +272,8 @@ key changes meaning or goes away.
 | `keepouts[]` | per keep-out: `name`, `status` (`ok`, `over`, `error` with `detail`), `what` (the area in words), `around`, `box` (`x0`, `y0`, `x1`, `y1`), `area_mm2`, `copper_mm2` (inside, summed over the layers), `max_mm2`, `allowed` (`nets`, `parts`), `layers[]` (`layer`, `copper_mm2`, `copper[]`: `net`, `mm2`, `what`, the most copper first; `nearest_mm`: on a clear layer, how far outside the area its nearest copper is, when within 20 mm), `notes[]`, `plot` |
 | `keepouts_since` | per keep-out `change` (`same`, `moved`, `new`) with `was_copper_mm2` and `was_status` |
 | `clearance_since` | `new[]` and `gone[]`: places too close now and not in the record before, and the other way round, by `a`, `b`, `layer` and `rule` |
+| `couplings[]` | per coupling: `name`, `from`, `to`, `status` (`ok`, `over`, `open`, `error` with `detail`), `freq_Hz`, `M_nH`, `k`, `shared_mOhm`, `L_from_nH` and `L_to_nH` (each loop closed through its port's part, in the model of the two), `max_nH`, `max_mV`, `switching` (`current_A`, `edge_ns` of the `from` loop, `edge_mV`: M × dI/dt, `shared_mV`: I × shared R, `victim_mV`: the two added), `over[]`, `notes[]`, `filaments`, `nets`, `mesh_mm`, `plot`, `model` |
+| `loops_since.couplings[]`, `loops_since.couplings_removed` | per coupling `change` (`same`, `moved`: M moved by more than 2 % or the result changed, `new`) with `was_M_nH` and `was_status`; the couplings in the earlier record and not in the sidecar file now |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
 `report.md` is the same record as text. Each loop has a PNG that shows the copper the model used,
@@ -270,7 +288,9 @@ capacitor inductance come on top. There is no dielectric, so no capacitance and 
 on nets outside the loop is not there, and neither are eddy currents in pours beyond the meshed box.
 Vias are solid bars. The field a loop radiates is the loop's own, as a small loop carrying a
 trapezoid of current: cables, ringing, and the planes and cans that shield it are not in it, so it
-ranks the loops and does not predict a measurement.
+ranks the loops and does not predict a measurement. A coupling is magnetic and through shared copper
+only: with no dielectric there is no coupling through capacitance, and the victim's input is taken as
+open, drawing no current.
 
 A rail's drop is the copper's share as well: connectors, wires, solder and the parts in the path come
 on top. It is the DC answer at one copper temperature (`temp_C`, 25 °C unless set; copper gains 0.39 %
@@ -315,7 +335,7 @@ with it, and treat the absolute value as an estimate.
 
 ## Exit codes
 
-0: every check passed. 1: a net is split, or a loop, a rail, a sense tap, a heat case or a line is
+0: every check passed. 1: a net is split, or a loop, a coupling, a rail, a sense tap, a heat case or a line is
 open, in error or over its limit, or the return-path screen lists more than `max_listed`, or copper
 is closer than its voltage allows, or a keep-out has copper in it, or (`status`) a record is
 missing, failing or out of date. 2: the board, the sidecar file or the solver

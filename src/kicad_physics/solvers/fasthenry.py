@@ -68,26 +68,61 @@ def solve(text, freq, binary=None, keep=None, timeout=1800, currents=False):
     exe = find_binary(binary)
     tmp = Path(tempfile.mkdtemp(prefix="loop-inductance-"))
     try:
-        (tmp / "loop.inp").write_text(text)
-        try:
-            r = subprocess.run([exe] + (["-d", "grids"] if currents else []) + ["loop.inp"], cwd=tmp,
-                               capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise SolverError(f"fasthenry ran over {timeout} s; use a coarser mesh or a smaller margin") from None
-        zc = tmp / "Zc.mat"
-        if keep:
-            keep = Path(keep)
-            keep.parent.mkdir(parents=True, exist_ok=True)
-            keep.write_text(text)
-        if r.returncode != 0 or not zc.is_file():
-            tail = "\n".join((r.stdout + r.stderr).strip().splitlines()[-6:])
-            raise SolverError(f"fasthenry failed:\n{tail}")
-        m = re.findall(r"([-+]?[\d.]+(?:e[-+]?\d+)?)\s*([-+][\d.]+(?:e[-+]?\d+)?)j", zc.read_text(), flags=re.I)
-        if not m:
-            raise SolverError("no impedance in fasthenry's Zc.mat")
-        re_z, im_z = float(m[-1][0]), float(m[-1][1])
+        z = _impedances(_run(tmp, text, exe, keep, timeout, ["-d", "grids"] if currents else []))
+        if z.shape != (1, 1):
+            raise SolverError(f"the model has {len(z)} ports; solve() takes one")
+        re_z, im_z = z[0, 0].real, z[0, 0].imag
         if not currents:
             return re_z, im_z / (2 * math.pi * freq)
         return re_z, im_z / (2 * math.pi * freq), _currents(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+ORDER = 4      # multipole order for a matrix: at FastHenry's own 2, Z12 and Z21 of two loops 20 mm apart differ by 10 %
+
+
+def matrix(text, freq, binary=None, keep=None, timeout=1800, order=ORDER):
+    """The impedance matrix between the model's ports at `freq`, in ohms, complex, n x n: its diagonal
+    is each port's own impedance, and Im(Z[i, j]) / (2 pi f) the mutual inductance between ports i and j.
+
+    The solver works out one column of the matrix at a time, and the field between ports far apart comes
+    from its multipole expansion, of `order`. Too low an order shows as Z[i, j] and Z[j, i] that differ,
+    though the copper makes them equal."""
+    exe = find_binary(binary)
+    tmp = Path(tempfile.mkdtemp(prefix="loop-inductance-"))
+    try:
+        return _impedances(_run(tmp, text, exe, keep, timeout, ["-o", str(order)]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run(tmp, text, exe, keep, timeout, args):
+    """Run fasthenry on `text` in the folder `tmp`. Returns the text of the Zc.mat it writes."""
+    (tmp / "loop.inp").write_text(text)
+    try:
+        r = subprocess.run([exe] + args + ["loop.inp"], cwd=tmp, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SolverError(f"fasthenry ran over {timeout} s; use a coarser mesh or a smaller margin") from None
+    zc = tmp / "Zc.mat"
+    if keep:
+        keep = Path(keep)
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text(text)
+    if r.returncode != 0 or not zc.is_file():
+        tail = "\n".join((r.stdout + r.stderr).strip().splitlines()[-6:])
+        raise SolverError(f"fasthenry failed:\n{tail}")
+    return zc.read_text()
+
+
+def _impedances(zc):
+    """The last impedance matrix in the text of a Zc.mat: a header that gives its size, then the rows."""
+    import numpy as np
+    heads = list(re.finditer(r"Impedance matrix for frequency\s*=\s*\S+\s+(\d+)\s*x\s*(\d+)", zc))
+    if not heads:
+        raise SolverError("no impedance in fasthenry's Zc.mat")
+    rows, cols = int(heads[-1].group(1)), int(heads[-1].group(2))
+    m = re.findall(r"([-+]?[\d.]+(?:e[-+]?\d+)?)\s*([-+][\d.]+(?:e[-+]?\d+)?)j", zc[heads[-1].end():], flags=re.I)
+    if len(m) < rows * cols:
+        raise SolverError(f"fasthenry's Zc.mat has {len(m)} of the {rows * cols} impedances it announces")
+    return np.array([complex(float(a), float(b)) for a, b in m[:rows * cols]]).reshape(rows, cols)
