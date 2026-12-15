@@ -231,10 +231,11 @@ def part_pads(ref, pads):
 # ---- boards for the heat check
 
 def stackup(*entries):
-    """The board's stack-up, top to bottom: (name, type, mm thick) or (name, type, mm thick, material)."""
+    """The board's stack-up, top to bottom: (name, type, mm thick), then if wanted the material (or None)
+    and the permittivity."""
     return " (setup (stackup " + " ".join(
-        f'(layer "{e[0]}" (type "{e[1]}") (thickness {e[2]})' + (f' (material "{e[3]}")' if len(e) > 3 else "") + ")"
-        for e in entries) + "))"
+        f'(layer "{e[0]}" (type "{e[1]}") (thickness {e[2]})' + (f' (material "{e[3]}")' if len(e) > 3 and e[3] else "")
+        + (f" (epsilon_r {e[4]})" if len(e) > 4 else "") + ")" for e in entries) + "))"
 
 
 def edge_rect(x0, y0, x1, y1):
@@ -331,3 +332,37 @@ def layer_change(inner=("GND", "GND"), stitch=None, to="B.Cu"):
     if stitch is not None:
         items.append(via_between("GND", 120, 110 + stitch))
     return pcb4(*items)
+
+
+FOUR_LAYERS = (("F.Cu", "copper", 0.035), ("dielectric 1", "prepreg", 0.2, "FR4", 4.3), ("In1.Cu", "copper", 0.035),
+               ("dielectric 2", "core", 1.0, "FR4", 4.5), ("In2.Cu", "copper", 0.035),
+               ("dielectric 3", "prepreg", 0.2, "FR4", 4.3), ("B.Cu", "copper", 0.035))
+
+
+def board_for_lines(*items, mask=None, ground=True, stack=FOUR_LAYERS):
+    """A four-layer board with its stack-up saved in it (0.2 mm of prepreg, a 1.0 mm core, 0.2 mm of
+    prepreg) and, with `ground`, a ground pour on In1.Cu from (100, 100) to (140, 120). `mask` is the
+    thickness of the solder mask the stack-up names."""
+    layers = list(stack or ())
+    if mask:
+        layers = [("F.Mask", "Top Solder Mask", mask), *layers, ("B.Mask", "Bottom Solder Mask", mask)]
+    return pcb4(*([stackup(*layers)] if stack else []), *([pour("GND", "In1.Cu", 100, 100, 140, 120)] if ground else []),
+                *items)
+
+
+def single_line(w=0.36, layer="F.Cu", y=110.0):
+    """A track SIG from J1 at 105 mm to J2 at 135 mm."""
+    return [part("J1", 105, y, [("1", 0, 0, "SIG")], layer=layer), part("J2", 135, y, [("1", 0, 0, "SIG")], layer=layer),
+            track("SIG", 105, y, 135, y, w=w, layer=layer)]
+
+
+def pair_line(w=0.2, gap=0.15, apart=0.0, longer=0.0):
+    """A pair DP and DN side by side from 105 to 135 mm. With `apart`, the last 5 mm of DN run that much
+    further from DP; with `longer`, DN goes on by that much past the end of DP."""
+    y2 = 110.0 + w + gap
+    items = [track("DP", 105, 110, 135, 110, w=w)]
+    if apart:
+        items += [track("DN", 105, y2, 130, y2, w=w), track("DN", 130, y2 + apart, 135, y2 + apart, w=w)]
+    else:
+        items.append(track("DN", 105, y2, 135 + longer, y2, w=w))
+    return items

@@ -13,8 +13,8 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
 3. **Try the change against the record.** `kicad-physics all BOARD.kicad_pcb --no-record` runs every
    check and, under each table, says what moved since the record in `BOARD.physics/`, without
    touching that record. Repeat steps 2 and 3 until the layout is where you want it. `--loop TEXT`,
-   `--rail TEXT` or `--case TEXT` narrows a run to the loops, rails or heat cases whose name contains
-   TEXT.
+   `--rail TEXT`, `--case TEXT` or `--line TEXT` narrows a run to the loops, rails, heat cases or
+   lines whose name contains TEXT.
 4. **Record it.** `kicad-physics all BOARD.kicad_pcb` writes the records. Commit them in the same
    commit as the board file, so the record's board checksum matches the board beside it.
 
@@ -164,6 +164,27 @@ or under `ignore` if the net should never be screened, and say why in a comment 
 `max_listed = 0` in `[returns]`, so that a later layout fails when it adds a place nobody has looked
 at. To put a number on a row, name the loop it opens in a `[[loop]]` table.
 
+## Naming a line
+
+A `[[line]]` table names a track or a pair that should have a set impedance: `pair = ["NET_P",
+"NET_N"]` for the two nets of one pair, or `nets = [...]` for single tracks, with `ohm` as the target
+(differential for a pair). Take the target from the part's data sheet or the bus standard (USB 90 Ω,
+most radio feeds 50 Ω, Ethernet and CAN 100 to 120 Ω), not from what the board happens to have.
+`kicad-physics impedance BOARD.kicad_pcb` then lists each line by the cross-sections its tracks
+really have, longest first, with the impedance of each.
+
+Before you trust it, open the board's stack-up in KiCad (Board Setup, Physical Stackup) and set it
+to the fab's: the dielectric thicknesses and permittivities there are the whole basis of the answer,
+and KiCad's defaults are not your fab's. The record's rows name the plane each stretch leans on and
+how far away it is: a row whose plane is two layers off, or `none`, is a place where the plane next
+to the track is cut away, and the return-path screen will show the same place.
+
+A line fails when more of it is off target than `allow_pct` (10 % of its length) or `allow_mm`
+allows. Leave room for the breakout at each end and no more. When a line fails, the record gives
+the width that would meet the target on its longest off-target stretch; change the track, or the
+stack-up with the fab, and run it again. Without `ohm` a line is listed and never fails, which is
+the way to see what a board has before deciding what it should have.
+
 ## Reading the result
 
 Take numbers from `summary.json`, not from the report pages. Its `schema` number goes up only when a
@@ -184,6 +205,8 @@ key changes meaning or goes away.
 | `heat[]` | per heat case: `name`, `status` (`ok`, `over`, `error`), `ambient_C`, `h_top_W_m2K`, `h_bottom_W_m2K`, `heat_W` (all the heat in the case), `parts_W`, `copper_W` and `rails[]` (`name`, `W`, `current_A`) when rails are in it, `hottest_C` and `rise_K` (the hottest copper), `hottest` (`layer`, `x`, `y`, `near`: the part, `pad`), `sources[]` (`name`, `W`, `pads`, `C`: its pads on average, `hottest_C`, `junction_C` with `junction_K_W`), `parts[]` (the ten hottest: `ref`, `C`), `part_limits[]` (`ref`, `C`, `limit_C`, `of`: `junction` or `pads`), `out_top_W`, `out_bottom_W`, `mesh_mm`, `nodes`, `mesh_check` (`mesh_mm`, `hottest_C`, `moved_pct`), the limits that were set (`max_C`, `max_rise_K`, `part_max_C`), `over[]`, `notes[]`, `detail` (why, when `error`), `plot` |
 | `returns` | the return-path screen: `status` (`ok`, `over`, `error`), `findings[]` (`n`, `kind` (`split`, `gap`, `off`, `via`), `net`, `layer`, `x`, `y`, `what`, `run_mm` (no plane for), `way_mm` (round a gap), `far_mm` (to the nearest return via or part), `accepted`), `listed`, `accepted`, `max_listed`, `counts`, `track_mm`, `off_mm`, `layers[]`, `planes[]`, `layer_changes` (`judged`, `median_mm`, `worst_mm`), `settings`, `notes[]`, `plots[]` |
 | `returns_since` | `new[]` and `gone[]`: places listed now and not in the record before, and the other way round, by `kind`, `net` and `layer` |
+| `impedance[]` | one entry per line: `name`, `status` (`ok`, `over`, `error` with `detail`), `kind` (`single`, `pair`), `nets`, `target_ohm`, `tolerance_pct`, `ohm` (of the cross-section most of it has; differential for a pair; null with no plane), `low_ohm`, `high_ohm`, `length_mm`, `off_mm` and `allowed_mm` (with a target), `no_plane_mm`, `at_holes_mm` (track ends in the clearance round the line's own vias, not judged), `vias`, `delay_ps`, `net_mm`, `skew_mm` and `skew_ps` (a pair), `fit` (`row`, `width_mm`: the width that would meet the target there), `rows[]` (`n`, `layer`, `planes[]` (`layer`, `net`, `side`, `mm`), `width_mm`, `gap_mm` (null where a pair runs apart), `pour_mm`, `length_mm`, `ohm`, `er_eff`, `ps_mm`, `off_pct`, `on_target`), `notes[]`, `plot` |
+| `impedance_since` | per line `change` (`same`, `moved`, `new`) with `was_ohm` and `was_status` |
 | `loops_since`, `rails_since`, `heat_since`, `selftest.since` | what moved since the record that was there before: `record` (its time), `board_changed`, and per loop, rail or case `change` (`same`, `moved`, `new`) with `was_L_nH`, `was_drop_mV` or `was_hottest_C`, and `was_status` |
 
 `report.md` is the same record as text. Each loop has a PNG that shows the copper the model used,
@@ -211,6 +234,12 @@ a case warms up, which makes it hotter unless `ambient_C` is that air. The rise 
 almost one for one with `h_W_m2K`, which is known to perhaps 30 %. A pulsed load is taken at the
 average power you give it.
 
+An impedance is the cross-section's, solved without loss from the stack-up as saved in the board:
+wrong permittivities or thicknesses there give a confident wrong answer. Vias, pads and bends are
+not in it, a track's sides are taken as upright, and a pair's two tracks as the same width. A
+finished board is commonly within 10 % of its calculated impedance and no closer, unless the fab
+builds and tests it as controlled impedance.
+
 The return-path screen judges the copper's shape and nothing else. It does not know which nets are
 fast, it counts a plane only on the next copper layer up or down, and its thresholds are judgement.
 A clean screen does not make a board quiet, and a listed row is a place to look, not a fault.
@@ -227,7 +256,7 @@ with it, and treat the absolute value as an estimate.
 
 ## Exit codes
 
-0: every check passed. 1: a net is split, or a loop, a rail, a sense tap or a heat case is open, in
-error or over its limit, or the return-path screen lists more than `max_listed`, or (`status`) a
-record is missing, failing or out of date. 2: the board, the
-sidecar file or the solver couldn't be used.
+0: every check passed. 1: a net is split, or a loop, a rail, a sense tap, a heat case or a line is
+open, in error or over its limit, or the return-path screen lists more than `max_listed`, or
+(`status`) a record is missing, failing or out of date. 2: the board, the sidecar file or the solver
+couldn't be used.

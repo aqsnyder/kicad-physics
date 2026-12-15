@@ -94,6 +94,7 @@ class Board:
     vias: list = field(default_factory=list)
     fills: list = field(default_factory=list)
     stack: list = field(default_factory=list)     # [{name, type, thickness, material, epsilon_r}], top to bottom
+    mask: dict = field(default_factory=dict)      # outer copper layer -> (solder mask mm, its epsilon_r or None)
     edge: list = field(default_factory=list)      # board outline as polylines [[(x, y), ...], ...], for drawings
     notes: list = field(default_factory=list)     # what the reader left out or assumed
     version: str = ""                             # the file's format version and the KiCad that wrote it
@@ -240,13 +241,15 @@ def load(path):
     # ---- layer stack
     copper = [l[1] for l in find(root, "layers")[1:] if isinstance(l, list) and len(l) > 2 and str(l[1]).endswith(".Cu")]
     total = _f(find(root, "general") or [], "thickness", default=1.6)
-    z, t, layers = {}, {}, []
+    z, t, layers, mask = {}, {}, [], {}
     stack = find(find(root, "setup") or [], "stackup")
     if stack is not None:
         zc, seen = 0.0, False
         for l in findall(stack, "layer"):
             th = _f(l, "thickness")
             name = str(l[1])
+            if name in ("F.Mask", "B.Mask") and th > 0:
+                mask[name[0] + ".Cu"] = (th, _f(l, "epsilon_r") or None)
             if name in copper:
                 z[name], t[name] = -(zc + th / 2), th or 0.035
                 seen = True
@@ -260,7 +263,7 @@ def load(path):
         for i, name in enumerate(copper):
             z[name] = -total * i / max(1, len(copper) - 1)
             t[name] = 0.035
-    b = Board(path, copper, z, t, stack=layers,
+    b = Board(path, copper, z, t, stack=layers, mask=mask if layers else {},
               version=f"{val(root, 'version', '?')} (KiCad {val(root, 'generator_version', '?')})")
     if not layers:
         b.notes.append(f"the board has no stackup saved in it: copper layers are spread evenly over "

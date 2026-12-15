@@ -7,7 +7,7 @@ a switching loop has, where a rail drops, what gets hot. This tool reads the boa
 things out from the real copper, and gives each one a number, a pass or fail, and a study record you can
 file with the design.
 
-Five checks are in this version:
+Six checks are in this version:
 
 | Check | Command | What it tells you |
 |---|---|---|
@@ -16,6 +16,7 @@ Five checks are in this version:
 | DC rails | `kicad-physics rails` | For each rail you name and the current it carries: the voltage lost in the copper, its resistance and heat, where the current density peaks, and the current in every via. Also whether the copper outlasts the fuse in a fault, and what the copper adds to a current-sense reading. |
 | Heat | `kicad-physics thermal` | For each case you describe (what each part gives off, the air around the board): the temperature of the copper on every layer, the hottest point, and each part's pads and junction. Metal-core boards included. |
 | Return paths | `kicad-physics returns` | Where a track's return current cannot follow it: tracks that cross a split or a gap in the plane next to them or run off its edge, and layer changes with nothing close by to take the return across. |
+| Impedance | `kicad-physics impedance` | For each line you name, a single track or a pair: the impedance of its tracks as routed, from their width, the planes and pours round them and the board's own stack-up, and how much of the line's length is off its target. |
 
 `kicad-physics all` runs them all, `kicad-physics status` says whether a board's study records are
 still about the board as it is now, and `kicad-physics guide` prints how to run a study, for a person
@@ -67,7 +68,7 @@ under WSL. The self-test and the rail check need no outside solver.
 
 What to check is written in `<board>.physics.toml` beside the board (or `-c FILE`). The self-test
 and the return-path screen need no sidecar file; the loop check needs its loops, the rail check its
-rails and the heat check its cases.
+rails, the heat check its cases and the impedance check its lines.
 
 ```toml
 freq = 10e6      # Hz the loops are solved at (default 10 MHz)
@@ -620,6 +621,109 @@ round), near its end (3 mm), over a single clearance hole (counted, not listed),
 another, off a plane's edge, and layer changes with a return via 2 and 8 mm away, beside one plane,
 and between planes of two nets with a capacitor 3 and 9 mm away.
 
+## Impedance
+
+A track and the plane next to it are a transmission line. A USB pair should be 90 Ω, an antenna feed
+50 Ω, and a line that is not reflects part of every edge. The fab's calculator gives the width for a
+target on a given stack-up; it cannot say whether the board was routed that way, all the way: the
+neck-down at a connector, the stretch where a pair runs apart, the slot in the plane the line crosses,
+the layer where the same width means another impedance.
+
+`kicad-physics impedance BOARD` reads that off the board. It walks each line's tracks as routed, a
+quarter of a millimetre at a time, and takes what is there: the track's width and thickness, the
+nearest plane under it and over it (through the stack-up saved in the board), a pour beside it on its
+own layer, the solder mask, and for a pair the gap to the other track. Every cross-section that
+turns up is solved as a field problem, and the line is listed by how much of its length has which
+impedance.
+
+```toml
+[[line]]
+name = "USB to the connector"
+pair = ["USB_DP", "USB_DN"]      # the two nets of one pair: the target is differential
+ohm = 90                         # optional; without it the line is listed and never fails
+# tolerance_pct = 10             # a stretch is on target within this (default 10)
+# allow_pct = 10                 # the share of the line's length that may be off target (default 10),
+# allow_mm = 4                   # or a length, which wins over allow_pct
+
+[[line]]
+name = "Antenna feed"
+nets = ["ANT_FEED"]              # single tracks: net names or patterns, each solved on its own
+ohm = 50
+
+[impedance]                      # optional, and so is every entry
+planes = ["GND", "+3V3"]         # the nets whose pours are planes (default: every pour of 50 mm² or more)
+er = 4.3                         # permittivity taken where the stack-up names none
+mask_um = 20                     # solder mask over the outer layers (default: the stack-up's own; 0 for none)
+mask_er = 3.3
+```
+
+```
+$ kicad-physics impedance hw/tag-board/tag-board.kicad_pcb
+| Line | Target (Ω) | Routed at (Ω) | Off by (%) | Length (mm) | Off target (mm) | Allowed (mm) | Result |
+|---|---|---|---|---|---|---|---|
+| USB to the connector (pair) | 90 | 92.0 | +2.3 | 30.1 | 2.9 | 3.0 | ok |
+| Antenna feed | 50 | 64.4 | +28.7 | 3.2 | 3.2 | 0.3 | OVER |
+```
+
+"Routed at" is the impedance of the cross-section most of the line has. The record lists them all,
+longest first, and draws the line with the stretches that are off its target marked:
+
+![A line's page in the impedance record: where the pair runs, with the stretch over a slot in its
+plane and the fan-out at the IC marked as off target, and the cross-section most of it has, to
+scale](docs/impedance-figure.png)
+
+| # | Layer | Its plane | Width (mm) | Gap (mm) | Pour beside it (mm) | Length (mm) | Ω differential | Off target (%) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | F.Cu | In1.Cu (`GND`) 0.2 mm below | 0.23 | 0.15 | – | 27.2 | 92.0 | +2.3 |
+| 2 | F.Cu | In1.Cu (`GND`) 0.2 mm below | 0.23 | 0.75 | – | 1.3 | 117.3 | +30.3 ✗ |
+| 3 | F.Cu | In2.Cu (`+3V3`) 1.235 mm below | 0.23 | 0.15 | – | 0.8 | 108.7 | +20.7 ✗ |
+
+Row 2 is the fan-out to the IC's pads and row 3 is 0.8 mm over a slot in the ground plane, where the
+nearest plane is the supply plane on the far side of the core. A line fails when more of its length
+is off target than `allow_pct` or `allow_mm` lets through, because a real line always has a
+breakout and a short one does no harm: what matters is how its length compares with the edge (a
+150 ps edge is about 25 mm long on FR4, and a stretch much shorter than a sixth of that is hardly
+seen). For a line that fails, the record says what width would meet the target on the longest
+stretch that is off it; here the antenna feed would be 50 Ω at 0.34 mm instead of 0.2 mm.
+
+For a pair the record also gives each track's routed length and the difference between them in mm
+and in picoseconds, and for every line the delay along its tracks.
+
+### What is modelled, and what isn't
+
+- The stack-up is the one saved in the board (Board Setup, Physical Stackup): the thickness of every
+  copper and dielectric layer, each dielectric's permittivity and the solder mask's thickness. A
+  board with no stack-up saved is refused. The permittivities are taken as given; FR4's falls by
+  several percent from 1 MHz to 1 GHz, and the fab's figure at the signal's frequency is the one
+  that counts.
+- A plane is poured copper of another net under or over the track's centre line, on the nearest
+  layer that has it: where the next layer is cut away, the one beyond it is found. Copper foil
+  stands on a core and is pressed into the prepreg, so on an inner layer the track's own height is
+  taken out of the prepreg side; on an outer layer it stands in the air under the mask.
+- A pour on the track's own layer counts when its edge is within four plane distances of the
+  track, on either side or both; further away it changes the answer by less than half a percent.
+- A pair is solved as a pair, with the gap it has at each step, up to a gap of 1 mm or five track
+  widths. Beyond that its tracks are solved one at a time and the row says `apart`; the differential
+  impedance is then twice the single one. Both tracks are taken to have the same width.
+- Vias, pads and bends are not in it, and neither is the end of a track inside the hole the planes
+  leave round its own via or drilled pad: that length is counted and named, not judged.
+- A track's sides are taken as upright (etching leaves the top a little narrower), and a plane that
+  ends close beside a track, without the track leaving it, still counts as a whole plane.
+- Loss is not solved, so nothing here depends on frequency.
+
+### Checked against
+
+| Case | Textbook | Solved |
+|---|---|---|
+| Thin strip midway between two planes of εr 4.3: 0.1 and 0.2 mm wide with the planes 0.6 mm apart, 0.6 mm wide with them 0.4 mm apart | 79.05, 59.47, 23.41 Ω: exact (Cohn) | 79.00, 59.43, 23.39 Ω |
+| Two thin strips between two planes, odd and even mode | exact (Cohn) | within 0.07 % |
+| Thin strip on 0.23 mm of εr 3.9 over a plane, air above | 79.99 Ω (Hammerstad and Jensen, good to 0.2 %) | 79.90 Ω |
+| The same 0.4 mm wide on 0.2 mm, and 0.1 mm wide on 1.0 mm | 51.42, 162.03 Ω | 51.36, 161.76 Ω |
+| Thin strip with ground 0.2 mm away on both sides and a plane 0.23 mm under it | 75.1 Ω (the grounded coplanar formula, good to a percent or so) | 74.6 Ω |
+
+`tests/test_tline.py` runs these. No measurement on a built board stands behind the numbers yet: a
+test coupon from the fab, or a TDR on the first boards, is what would.
+
 ## Study records
 
 Each check writes a folder you can keep with the design data: `<board>.physics/<check>/` beside the
@@ -650,6 +754,10 @@ tag-board.physics/
     report.html  report.md  summary.json
     returns_F_Cu.png                                           one drawing per layer with tracks
     inputs/          the sidecar file, when there is one
+  impedance/
+    report.html  report.md  summary.json
+    line1_USB_to_the_connector.png                             one drawing per line
+    inputs/          the sidecar file
 ```
 
 Every record says where it came from: the tool version, the board file's name and SHA-256, its git
@@ -718,17 +826,19 @@ only when a key changes meaning or goes away.
 | `--loop TEXT` | `loops`, `all`: only loops whose name contains TEXT (repeatable) |
 | `--rail TEXT` | `rails`, `all`: only rails and sense taps whose name contains TEXT (repeatable) |
 | `--case TEXT` | `thermal`, `all`: only heat cases whose name contains TEXT (repeatable) |
+| `--line TEXT` | `impedance`, `all`: only lines whose name contains TEXT (repeatable) |
 | `--keep DIR` | `loops`, `all`: keep each loop's FastHenry input in DIR |
 | `--fasthenry PATH` | `loops`, `all`: the solver binary |
 | `--jobs N` | `loops`, `all`: loops solved at once (default 2) |
 
-A run narrowed with `--loop`, `--rail` or `--case` prints its result and leaves the board's study
-record as it is, so that record always covers every loop, rail and case; with `--out DIR` the part is
-written there.
+A run narrowed with `--loop`, `--rail`, `--case` or `--line` prints its result and leaves the board's
+study record as it is, so that record always covers every loop, rail, case and line; with `--out DIR`
+the part is written there.
 
-Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap or a heat case is open,
-in error or over its limit, the return-path screen lists more than `max_listed`, or for `status` a
-record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't be used.
+Exit code 0: every check passed. 1: a net is split, a loop, a rail, a sense tap, a heat case or a line
+is open, in error or over its limit, the return-path screen lists more than `max_listed`, or for
+`status` a record is missing, failing or stale. 2: the board, the sidecar file or the solver couldn't
+be used.
 
 Results go to standard output. The `study record at` lines and notes about the run go to standard
 error, so the output can be piped into a file or a CI summary.

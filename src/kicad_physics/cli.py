@@ -5,6 +5,7 @@
     kicad-physics rails board.kicad_pcb        DC drop, heat, current density and via current of its rails
     kicad-physics thermal board.kicad_pcb      how hot the board and its parts get, for each case of heat
     kicad-physics returns board.kicad_pcb      where a track's return current cannot follow it in the plane
+    kicad-physics impedance board.kicad_pcb    what the routed tracks of a line come to, against its target
     kicad-physics all board.kicad_pcb          the self-test, then every check the sidecar file defines
     kicad-physics status board.kicad_pcb       are the study records there, passing, and made from this board?
     kicad-physics guide                        how to run a study, for a person or an agent
@@ -14,10 +15,9 @@ Each check prints a Markdown table and writes a study record (report, plots, num
 <board>.physics/<check>/ beside the board, or under --out DIR. Where a record is already there, the check
 also says what has changed since it.
 
-Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail or a heat case is open,
-in error or over a limit; more return-path findings than allowed), or for status, a record is missing, failing
-or out of date. 2: the board, the
-sidecar file or a solver couldn't be used.
+Exit code 0: every check passed. 1: a check failed (a net is split; a loop, a rail, a heat case or a line
+is open, in error or over a limit; more return-path findings than allowed), or for status, a record is
+missing, failing or out of date. 2: the board, the sidecar file or a solver couldn't be used.
 """
 import argparse
 import json
@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__, board as kboard, report
-from .checks import loop, rail, returns, selftest, sense, thermal
+from .checks import impedance, loop, rail, returns, selftest, sense, thermal
 from .geometry import Copper
 from .solvers import fasthenry
 
@@ -212,6 +212,26 @@ def do_returns(run):
     return res, moved, page
 
 
+def do_impedance(run):
+    """The controlled-impedance lines: what their tracks come to as routed."""
+    only = getattr(run.a, "line", None)
+    solved = impedance.run(run.board, run.copper, run.cfg, only)
+    if not solved:
+        raise UsageError(f"{run.cpath} lists no lines" + (" matching --line" if only else ""))
+    results = [r for r, _ in solved]
+    print(impedance.table(results))
+    for note in dict.fromkeys(n for r in results for n in r.get("notes", [])):
+        print(f"note: {note}", file=sys.stderr)
+    moved = impedance.since(run.previous("impedance"), results, run.prov["board"]["sha256"])
+    if moved is not None:
+        if only:
+            moved["removed"] = []                     # the ones left out of this run are not gone
+        print("\n" + "\n".join(impedance.since_lines(moved, results)))
+    folder = run.folder("impedance", part=bool(only))
+    page = impedance.write_record(folder, run.board, run.cpath, solved, run.prov, moved) if folder else None
+    return results, moved, page
+
+
 def cmd_selftest(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -265,6 +285,18 @@ def cmd_returns(a, argv):
     return 0 if ok else 1
 
 
+def cmd_impedance(a, argv):
+    run = Run(a, argv, need_sidecar=True)
+    results, moved, page = do_impedance(run)
+    ok = all(r["status"] == "ok" for r in results)
+    summary = dict(run.prov, check="impedance", solver=impedance.SOLVER, status="ok" if ok else "fail",
+                   impedance=results)
+    if moved is not None:
+        summary["impedance_since"] = moved
+    run.done(summary, [("impedance", page)])
+    return 0 if ok else 1
+
+
 def cmd_all(a, argv):
     run = Run(a, argv, need_sidecar=False)
     res, page = do_selftest(run)
@@ -314,6 +346,16 @@ def cmd_all(a, argv):
         pages.append(("returns", page))
     else:
         print("note: no [returns] table in the sidecar file, so the return paths are not screened", file=sys.stderr)
+    if run.cfg.get("line"):
+        print()
+        results, moved, page = do_impedance(run)
+        summary["impedance"] = results
+        if moved is not None:
+            summary["impedance_since"] = moved
+        ok = ok and all(r["status"] == "ok" for r in results)
+        pages.append(("impedance", page))
+    else:
+        print("note: no [[line]] tables in the sidecar file, so the impedance check has nothing to do", file=sys.stderr)
     summary["status"] = "ok" if ok else "fail"
     run.done(summary, pages)
     return 0 if ok else 1
@@ -333,6 +375,8 @@ def cmd_status(a, argv):
                                                        ("thermal", ("heat",))) if any(cfg.get(t) for t in tables)]
     if "returns" in cfg:
         checks.append("returns")
+    if cfg.get("line"):
+        checks.append("impedance")
     for check in checks:
         prev = report.previous(report.record_folder(bpath, check, a.out))
         if prev is None:
@@ -398,6 +442,9 @@ def parser():
     def case_option(p):
         p.add_argument("--case", action="append", help="only heat cases whose name contains this text (repeatable)")
 
+    def line_option(p):
+        p.add_argument("--line", action="append", help="only lines whose name contains this text (repeatable)")
+
     def drc_option(p):
         p.add_argument("--drc", metavar="FILE", help="KiCad's DRC report of this board (kicad-cli pcb drc --format "
                                                      "json): nets it lists as unconnected are unrouted, not "
@@ -421,12 +468,17 @@ def parser():
           "off its edge, or change layer far from a via that lets the return change plane too. Needs no sidecar "
           "file; a [returns] table in it sets what counts as a plane, which nets to screen and the limit.",
           cmd_returns)
+    line_option(check("impedance", "what the routed tracks of a line come to, against its target",
+                      "Solve each line in the sidecar file's [[line]] tables: the impedance of its tracks as "
+                      "routed, from their width, the planes and pours round them and the board's own stack-up, "
+                      "and how much of the line's length is off its target.", cmd_impedance))
     p = check("all", "the self-test, then every check the sidecar file defines",
               "Run the self-test, then each check that has tables in the sidecar file.", cmd_all)
     drc_option(p)
     loop_options(p)
     rail_option(p)
     case_option(p)
+    line_option(p)
 
     p = sub.add_parser("status", help="are the study records there, passing, and made from this board?",
                        description="Look at the study records of a board without running anything: is there one "

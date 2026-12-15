@@ -658,3 +658,183 @@ def returns(board, row, drawn, found, path):
     fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left / width, 0.08 / height), ncol=2, frameon=False,
                fontsize=8.5, labelcolor=INK2, handlelength=1.8, columnspacing=1.6)
     fig.savefig(path, facecolor=SURFACE)
+
+
+@_styled
+def impedance(board, result, drawn, path):
+    """Draw one controlled-impedance line: where it runs, with the stretches that are off its target marked,
+    and to scale the cross-section most of it has. Saved as a PNG."""
+    import numpy as np
+    from matplotlib import patheffects
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.collections import LineCollection
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, Rectangle
+
+    target, tol, pair = result.get("target_ohm"), result.get("tolerance_pct", 0), result["kind"] == "pair"
+    x, y, ux, uy, ds = np.array([s[:5] for s in drawn["steps"]]).T
+    z = np.array([np.nan if s[5] is None or s[5] == "hole" else s[5] for s in drawn["steps"]])
+    hole = np.array([s[5] == "hole" for s in drawn["steps"]])
+    on_layer = np.array([s[6] for s in drawn["steps"]])
+    seg = np.stack([np.column_stack([x - ux * ds / 2, y - uy * ds / 2]),
+                    np.column_stack([x + ux * ds / 2, y + uy * ds / 2])], axis=1)
+    bare = np.isnan(z) & ~hole
+    off = ~np.isnan(z) & (abs(z / target - 1) > tol / 100 + 1e-9) if target else np.zeros(len(z), bool)
+    px = [p[0] for p in drawn["pads"]]
+    py = [p[1] for p in drawn["pads"]]
+    x0, x1, y0, y1 = min([*seg[:, :, 0].ravel(), *px]), max([*seg[:, :, 0].ravel(), *px]), \
+        min([*seg[:, :, 1].ravel(), *py]), max([*seg[:, :, 1].ravel(), *py])
+    pad = max(1.5, 0.12 * max(x1 - x0, y1 - y0))
+    x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad, y1 + pad
+    left, gap_w, right, head, foot, bw = 0.75, 0.75, 0.3, 1.25, 1.55, 4.6
+    scale = min(6.4 / (x1 - x0), 5.0 / (y1 - y0))   # the map as large as fits 6.4 by 5 inches
+    aw, ah = max(2.6, (x1 - x0) * scale), max(2.2, (y1 - y0) * scale)
+    width, height = max(left + aw + gap_w + bw + right, 11.0), head + ah + foot
+    fig = Figure(figsize=(width, height), dpi=150, facecolor=SURFACE)
+    FigureCanvasAgg(fig)
+    down = lambda inches: 1 - inches / height       # noqa: E731
+
+    ax = fig.add_axes([left / width, foot / height, aw / width, ah / height])
+    ax.set_anchor("NW")
+    for pts in board.edge:
+        ax.plot([q[0] for q in pts], [q[1] for q in pts], color=INK2, linewidth=0.7, zorder=2)
+    ax.scatter(px, py, s=16, marker="s", color=AXIS, zorder=3, linewidths=0)
+    for sel, colour, lw, style, order in ((hole, INK2, 1.0, "solid", 4), (~off & ~bare & ~hole, NET_COLOURS[0], 2.2, "solid", 4),
+                                          (off, CRITICAL, 3.0, "solid", 5), (bare, INK, 2.2, (0, (1.2, 1.2)), 6)):
+        if sel.any():
+            ax.add_collection(LineCollection(seg[sel], colors=colour, linewidths=lw, linestyles=style,
+                                             capstyle="butt" if style != "solid" else "round", zorder=order))
+    if drawn["vias"]:
+        ax.scatter([v[0] for v in drawn["vias"]], [v[1] for v in drawn["vias"]], s=34, marker="o", facecolors=SURFACE,
+                   edgecolors=INK, linewidths=1.0, zorder=7)
+    halo = [patheffects.withStroke(linewidth=2.5, foreground=SURFACE)]
+    refs = {}
+    for qx, qy, ref in drawn["pads"]:
+        refs.setdefault(ref, []).append((qx, qy))
+    per_pt = (x1 - x0) / (aw * 72)                  # mm per point, where the map fills its panel's width
+    per_pt = max(per_pt, (y1 - y0) / (ah * 72))
+    for ref, at in refs.items():
+        ax.text(sum(q[0] for q in at) / len(at), min(q[1] for q in at) - 5 * per_pt, ref, fontsize=8, color=INK2,
+                ha="center", va="bottom", path_effects=halo, zorder=8, clip_on=True)
+    layers = list(dict.fromkeys(row["layer"] for row in result["rows"]))
+    if len(layers) > 1:                             # each layer's name by the middle of its longest run
+        for layer in layers:
+            here = np.flatnonzero((on_layer == layer) & ~hole)
+            if len(here):
+                run = max(np.split(here, np.flatnonzero(np.diff(here) > 1) + 1), key=len)
+                i = run[len(run) // 2]
+                nx, ny = (-uy[i], ux[i]) if ux[i] > 1e-9 or (abs(ux[i]) <= 1e-9 and uy[i] < 0) else (uy[i], -ux[i])
+                ax.text(x[i] + 9 * per_pt * nx, y[i] + 9 * per_pt * ny, layer, fontsize=8, color=INK, ha="center",
+                        va="center", path_effects=halo, zorder=8, clip_on=True)
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y1, y0)                             # y runs down, as in KiCad
+    _frame(ax, "Where it runs", ylabel=True)
+
+    # the cross-section, to scale and the way up it is in the board
+    sec, row = drawn["section"], drawn["row"]
+    up = -1.0 if drawn["top_is_base"] else 1.0      # the section's own y runs from its base to its cover
+    half = sec.w / 2 if sec.gap is None else sec.gap / 2 + sec.w
+    depth, closed = sec.depths(), sec.planes()
+    near = min(d for d, c in zip(depth, closed) if c) if any(closed) else max(depth)
+    reach = half + max(2.0 * near, 1.5 * sec.w, (sec.side or 0) + sec.w)
+    foil = min(0.035, 0.25 * near)
+    lo = -depth[0] - (foil if closed[0] else 0)
+    hi = (depth[1] + foil) if closed[1] else max(depth[1], sec.t) + max(3 * sec.t, 0.6 * near)
+    bx = fig.add_axes([(left + aw + gap_w) / width, foot / height, bw / width, ah / height])
+    bx.set_anchor("NW")
+    tones, copper = ["#e9efe4", "#dfe8d8"], "#b06a2c"
+
+    def box(xa, ya, xb, yb, **kw):
+        bx.add_patch(Rectangle((xa, min(up * ya, up * yb)), xb - xa, abs(yb - ya), linewidth=0, **kw))
+
+    def band(ya, yb, er, k):
+        box(-reach, ya, reach, yb, facecolor=tones[k % 2], zorder=1)
+        if yb - ya > 0.07 * (hi - lo):
+            bx.text(reach * 0.97, up * (ya + yb) / 2, f"εr {er:g}", fontsize=8, color=INK2, ha="right", va="center", zorder=6)
+    yy = 0.0
+    for k, (mm, er) in enumerate(sec.base):
+        if mm is not None:
+            band(yy - mm, yy, er, k)
+            yy -= mm
+    yy = 0.0
+    for k, (mm, er) in enumerate(sec.cover):
+        if mm is not None:
+            band(yy, yy + mm, er, k + 1)
+            yy += mm
+    named = {("above" if (word == "base") == drawn["top_is_base"] else "below"): word for word in ("base", "cover")}
+    for p in row["planes"]:
+        ya = -depth[0] if named[p["side"]] == "base" else depth[1]
+        yb = ya + (-foil if named[p["side"]] == "base" else foil)
+        box(-reach, ya, reach, yb, facecolor=INK2, zorder=3)
+        inward = 1 if named[p["side"]] == "base" else -1
+        bx.text(-reach * 0.97, up * (ya + inward * 0.03 * (hi - lo)), f"{p['layer']}  {p['net']}", fontsize=8, color=INK, ha="left",
+                va="bottom" if up * inward > 0 else "top", zorder=6)
+    spans = [(-sec.w / 2, sec.w / 2)] if sec.gap is None else [(-half, -sec.gap / 2), (sec.gap / 2, half)]
+    solid = list(spans)
+    if sec.side is not None:
+        solid += [(-reach, -half - sec.side), (half + sec.side, reach)]
+    t_drawn = max(sec.t, 0.012 * (hi - lo))
+    if sec.coat:
+        m = sec.coat[0]
+        box(-reach, 0, reach, m, facecolor=GOOD, alpha=0.45, zorder=2)
+        for a, b in solid:
+            box(max(a - m, -reach), 0, min(b + m, reach), t_drawn + m, facecolor=GOOD, alpha=0.45, zorder=2)
+    for a, b in solid:
+        box(a, 0, b, t_drawn, facecolor=copper if (a, b) in spans else INK2, zorder=4)
+    bx.set_xlim(-reach, reach)
+    bx.set_ylim(*sorted((up * lo, up * hi)))
+    _frame(bx, f"The cross-section of {row['length_mm']:.1f} mm of it (row 1), to scale", ylabel=True)
+    said = [f"track {sec.w:g} mm wide, {sec.t * 1e3:.0f} µm thick" + (f", {sec.gap:g} mm from its pair" if sec.gap else "")]
+    said += [f"{p['layer']} ({p['net']}) {p['mm']:g} mm {p['side']}" for p in row["planes"]] or ["no plane"]
+    if sec.side is not None:
+        said.append(f"a pour {sec.side:g} mm beside it")
+    if sec.coat:
+        said.append(f"solder mask {sec.coat[0] * 1e3:.0f} µm (εr {sec.coat[1]:g})")
+    lines, line = [], ""
+    for part in said:                               # wrapped to the panel's width
+        if line and len(line) + len(part) > 58:
+            lines.append(line + ",")
+            line = part
+        else:
+            line = f"{line}, {part}" if line else part
+    lines.append(line)
+    fig.canvas.draw()                               # the panel takes its true height, to scale, only now
+    fig.text((left + aw + gap_w) / width, bx.get_position().y0 - 0.45 / height, "\n".join(lines), fontsize=8.5,
+             color=INK2, va="top", linespacing=1.4)
+
+    fig.text(left / width, down(0.32), f"Impedance: {result['name']}", fontsize=13, color=INK, weight="bold", va="center")
+    unit = "Ω differential" if pair else "Ω"
+    parts = [f"{result['length_mm']:.1f} mm", "most of it has no plane" if result["ohm"] is None else
+             f"most of it {result['ohm']:.1f} {unit}"]
+    if target:
+        parts += [f"target {target:g} Ω within {tol:g} %",
+                  f"{result['off_mm']:.1f} mm off target ({result['allowed_mm']:.1f} mm allowed)"]
+    sub = fig.text(left / width, down(0.64), "     ".join(parts) + ("" if target else "     no target set"),
+                   fontsize=10.5, color=INK, va="center")
+    if target:
+        ok = result["status"] == "ok"
+        fig.canvas.draw()
+        end = sub.get_window_extent().x1 / fig.bbox.width
+        fig.text(end + 0.012, down(0.64), "✓ on target" if ok else "✗ off target", fontsize=10, weight="bold",
+                 color=SURFACE, va="center", bbox=dict(boxstyle="round,pad=0.3", facecolor=GOOD if ok else CRITICAL,
+                                                       edgecolor="none"))
+    keys = [Line2D([], [], color=NET_COLOURS[0], linewidth=2.2, label="on target" if target else "track of the line")]
+    if target:
+        keys.append(Line2D([], [], color=CRITICAL, linewidth=3.0, label="off target"))
+    if bare.any():
+        keys.append(Line2D([], [], color=INK, linewidth=2.2, linestyle=(0, (1.2, 1.2)), label="no plane under or over it"))
+    if hole.any():
+        keys.append(Line2D([], [], color=INK2, linewidth=1.0, label="in a via's or pad's clearance: not solved"))
+    if drawn["vias"]:
+        keys.append(Line2D([], [], linestyle="none", marker="o", markersize=6, markerfacecolor=SURFACE,
+                           markeredgecolor=INK, label="via"))
+    keys += [Line2D([], [], linestyle="none", marker="s", markersize=5, color=AXIS, label="pad on the line's nets"),
+             Patch(facecolor=copper, label="the track"), Patch(facecolor=INK2, label="plane or pour"),
+             Patch(facecolor=tones[0], label="laminate")]
+    if sec.coat:
+        keys.append(Patch(facecolor=GOOD, alpha=0.45, label="solder mask"))
+    fig.legend(handles=keys, loc="lower left", bbox_to_anchor=(left / width, 0.1 / height), ncol=5, frameon=False,
+               fontsize=8.5, labelcolor=INK2, handlelength=1.8, columnspacing=1.6)
+    fig.savefig(path, facecolor=SURFACE)
+    return path
