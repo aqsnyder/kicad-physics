@@ -244,3 +244,38 @@ def test_a_loop_that_settles_at_once_keeps_its_box(tmp_path):
     r = model.run(board.load(p), {"port": "P1:1-2", "path": ["J1:2-1"], "freq": 1e4}, {})
     assert r["margin_mm"] == 4.0 and abs(r["margin_check"]["moved_pct"]) <= model.WIDEN_PCT
     assert not any("taken out" in n for n in r["notes"])
+
+
+def _fails_after(monkeypatch, name, n):
+    """Make fasthenry.`name` fail from its call n + 1 on, as a solve that runs over its time does."""
+    real, calls = getattr(fasthenry, name), []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) > n:
+            raise fasthenry.SolverError("fasthenry ran over 1800 s; use a coarser mesh or a smaller margin")
+        return real(*a, **k)
+    monkeypatch.setattr(fasthenry, name, flaky)
+
+
+def test_a_box_check_that_cannot_solve_the_wider_box_keeps_the_result(tmp_path, monkeypatch):
+    _fails_after(monkeypatch, "solve", 1)
+    p = tmp_path / "t.kicad_pcb"
+    p.write_text(track_out_and_back(reach=8.0))
+    r = model.run(board.load(p), {"name": "out", "port": "P1:1-2", "path": ["J1:2-1"], "margin": 3.0}, {"freq": 1e7})
+    assert r["status"] == "ok" and r["margin_mm"] == 3.0 and r["L_nH"] > 0 and r["area_mm2"] > 0
+    assert r["margin_check"] == {"margin_mm": 6.0, "error": "fasthenry ran over 1800 s; use a coarser mesh or a "
+                                                           "smaller margin"}
+    assert any(n.startswith("the box check stopped at 3 mm: the solve with the box at 6 mm failed")
+               for n in r["notes"])
+
+
+def test_a_loop_the_solver_fails_on_is_an_error_and_the_run_goes_on(tmp_path, capsys, monkeypatch):
+    _fails_after(monkeypatch, "solve", 0)
+    (tmp_path / "t.kicad_pcb").write_text(rectangle_loop())
+    (tmp_path / "t.physics.toml").write_text(
+        'freq = 1e6\n[[loop]]\nname = "big"\nport = "P1:1-2"\npath = ["J1:2-1"]\n')
+    assert cli.main(["loops", str(tmp_path / "t.kicad_pcb")]) == 1
+    assert "| big | – |" in capsys.readouterr().out
+    s = json.loads((tmp_path / "t.physics" / "loops" / "summary.json").read_text())
+    assert s["loops"][0]["status"] == "error" and "ran over 1800 s" in s["loops"][0]["detail"]

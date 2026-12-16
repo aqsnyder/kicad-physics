@@ -146,14 +146,25 @@ def solve(res, m, binary=None, keep=None, widen=None):
         return res
     kp = Path(keep) / ("coupling_" + loop.slug(res["name"]) + ".inp") if keep else None
     f = res["freq_Hz"]
-    z = fasthenry.matrix(m.text, f, binary, keep=kp)
+    try:
+        z = fasthenry.matrix(m.text, f, binary, keep=kp)
+    except fasthenry.SolverError as e:                # this coupling fails, not the run
+        res.update(status="error", detail=loop._first_line(e), notes=m.notes)
+        return res
     if widen and m.inputs:
         first, moved = m.margins, 0.0
         for k in range(loop.WIDENINGS + 1):
             i = m.inputs
             ends = [e[:2] + (loop.wider(g),) + e[3:] for e, g in zip((i["first"], i["second"]), m.margins)]
-            m2 = loop.build_pair(**dict(i, first=ends[0], second=ends[1]))
-            z2 = fasthenry.matrix(m2.text, f, binary)
+            try:
+                m2 = loop.build_pair(**dict(i, first=ends[0], second=ends[1]))
+                z2 = fasthenry.matrix(m2.text, f, binary)
+            except (fasthenry.SolverError, loop.LoopError) as e:
+                wide = [loop.wider(g) for g in m.margins]
+                res["margin_check"] = {"margins_mm": wide, "error": loop._first_line(e)}
+                m.notes.append(loop.stopped(m.margins, wide, e, "M and the rest are"))
+                moved = 0.0
+                break
             a, b = _mutual(z, f), _mutual(z2, f)
             moved = 100 * (b - a) / a if a > 0 else 0.0
             res["margin_check"] = {"margins_mm": list(m2.margins), "M_nH": _sig(b), "moved_pct": round(float(moved), 1)}

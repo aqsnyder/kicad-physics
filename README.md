@@ -370,7 +370,10 @@ either loop does: on a made-up board, a loop beside the far end of another's tra
 once the pour under that track was in the box.
 
 The check costs a second solve, on a bigger model, and more where it widens; `margin_check = false` (for
-one loop or coupling, or at the top of the file) leaves it out once you know the margins they need.
+one loop or coupling, or at the top of the file) leaves it out once you know the margins they need. A
+wider solve that fails, by running over the solver's 30 minutes for one, stops the check and leaves the
+result from the box it had, with a note; a loop whose own solve fails is reported as an error and the
+other loops still run.
 
 ### Checked by a second solver
 

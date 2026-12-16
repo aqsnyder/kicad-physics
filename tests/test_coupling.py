@@ -221,3 +221,21 @@ def test_a_coupling_whose_boxes_cut_off_the_return_is_widened(tmp_path):
     assert min(wide["margins_mm"]) > 3.0 and abs(wide["margin_check"]["moved_pct"]) <= coupling.WIDEN_PCT
     assert wide["M_nH"] < 0.9 * narrow["M_nH"]       # the return under the far end of the track is in the box
     assert any("set margin =" in n for n in wide["notes"])
+
+
+@solver
+def test_a_coupling_whose_wider_solve_fails_keeps_its_result(tmp_path, monkeypatch):
+    real, calls = fasthenry.matrix, []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            raise fasthenry.SolverError("fasthenry ran over 1800 s; use a coarser mesh or a smaller margin")
+        return real(*a, **k)
+    monkeypatch.setattr(fasthenry, "matrix", flaky)
+    loops = [{"name": "out", "port": "P1:1-2", "path": ["J1:2-1"], "margin": 3.0},
+             {"name": "beside", "port": "P2:1-2", "path": ["J2:2-1"], "margin": 3.0}]
+    r = solved(tmp_path, out_and_back_beside(), {"from": "out", "to": "beside"}, loops=loops, freq=1e7)
+    assert r["status"] == "ok" and r["M_nH"] > 0 and r["margins_mm"] == [3.0, 3.0]
+    assert r["margin_check"]["margins_mm"] == [6.0, 6.0] and "ran over" in r["margin_check"]["error"]
+    assert any(n.startswith("the box check stopped at 3 and 3 mm") for n in r["notes"])
