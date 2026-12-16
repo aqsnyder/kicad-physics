@@ -501,6 +501,23 @@ def _size(area):
     return math.sqrt(sum(abs(c) ** 2 for c in area))
 
 
+def _first_line(e):
+    return str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+
+
+def _mm(ms):
+    return " and ".join(f"{g:g}" for g in ms) + " mm"
+
+
+def stopped(at, wide, e, what):
+    """The note when a box check could not solve the wider box: the result stands, from the box it has.
+    `at` and `wide` are the margins, one per loop."""
+    boxes = "boxes" if len(at) > 1 else "box"
+    return (f"the box check stopped at {_mm(at)}: the solve with the {boxes} at {_mm(wide)} failed "
+            f"({_first_line(e)}), so {what} from the {boxes} at {_mm(at)}, and a box that cuts off the return "
+            f"reads high")
+
+
 def _moves(check):
     """What still moves in a margin check, in words, or ''."""
     out = []
@@ -527,7 +544,11 @@ def solve(res, m, binary=None, keep=None, widen=None):
         return res
     kp = Path(keep) / (slug(res["name"]) + ".inp") if keep else None
     f = res["freq_Hz"]
-    r, l, flow = fasthenry.solve(m.text, f, binary, keep=kp, currents=True)
+    try:
+        r, l, flow = fasthenry.solve(m.text, f, binary, keep=kp, currents=True)
+    except fasthenry.SolverError as e:                # this loop fails, not the run
+        res.update(status="error", detail=_first_line(e), notes=m.notes)
+        return res
     try:
         area, why = _area(m, r, l, f, flow), None
     except NoCurrents as e:
@@ -535,8 +556,14 @@ def solve(res, m, binary=None, keep=None, widen=None):
     if widen and m.inputs:
         first, moved = m.margin, ""
         for k in range(WIDENINGS + 1):
-            m2 = build(**m.inputs, margin=wider(m.margin))
-            r2, l2, flow2 = fasthenry.solve(m2.text, f, binary, currents=True)
+            try:
+                m2 = build(**m.inputs, margin=wider(m.margin))
+                r2, l2, flow2 = fasthenry.solve(m2.text, f, binary, currents=True)
+            except (fasthenry.SolverError, LoopError) as e:
+                res["margin_check"] = {"margin_mm": wider(m.margin), "error": _first_line(e)}
+                m.notes.append(stopped([m.margin], [wider(m.margin)], e, "the inductance and the area are"))
+                moved = ""
+                break
             try:
                 area2, why2 = _area(m2, r2, l2, f, flow2), None
             except NoCurrents as e:
