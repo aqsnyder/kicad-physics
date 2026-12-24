@@ -10,6 +10,8 @@ from kicad_physics.geometry import Copper
 
 from boards import FOUR_LAYERS, antenna_corner, pcb4, pour, rule_area, stackup, track, via_between
 
+pytestmark = pytest.mark.usefixtures("each_kicad")
+
 BOX = [130, 100, 140, 106]
 
 

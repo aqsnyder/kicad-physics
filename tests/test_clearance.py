@@ -8,7 +8,10 @@ from kicad_physics.checks import clearance
 from kicad_physics.checks.clearance import need, rules, spacing
 from kicad_physics.geometry import Copper
 
-from boards import FOUR_LAYERS, drawn, pad_beside_a_track, part_pads, pcb4, pour, side_by_side, stackup, track, via_between
+from boards import (FOUR_LAYERS, drawn, pad_beside_a_track, part_pads, pcb4, pour, side_by_side, stackup, track,
+                    unused_lands_off, via_between)
+
+pytestmark = pytest.mark.usefixtures("each_kicad")
 
 MASKED = {"coated": True, "conformal": False, "altitude_m": 0.0}
 BARE = dict(MASKED, coated=False)
@@ -106,6 +109,11 @@ def test_a_pad_is_open_copper(tmp_path):
     assert found(res) == [("HV", "LOW", "F.Cu", "A6", 1.0, 1.5)] and res["findings"][0]["between"] == ["pad J1:1", "a track"]
     assert measure(tmp_path, pad_beside_a_track(1.6))["status"] == "ok"
     assert found(measure(tmp_path, pad_beside_a_track(0.6), conformal=True)) == [("HV", "LOW", "F.Cu", "A7", 0.6, 0.8)]
+
+
+def test_a_via_with_no_land_on_a_layer_is_as_wide_as_its_hole_there(tmp_path):
+    off = [via_between("HV", 135, 105, more=unused_lands_off()), track("L1", 135.35, 102, 135.35, 108, 0.2, layer="In1.Cu")]
+    assert found(measure(tmp_path, off)) == [("HV", "L1", "In1.Cu", "B1", 0.1, 0.25)]
 
 
 def test_a_via_is_copper_on_every_layer_it_passes(tmp_path):

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,13 +9,42 @@ description = "Physics checks on a KiCad board, read straight from the .kicad_pc
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Aaron Snyder" }]
+# SPDX license expression (PEP 639). It replaces the "License ::" trove classifier, which setuptools >= 77 refuses
+# next to a license expression.
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "kicad", "eda", "pcb", "pcb-design", "loop-inductance", "fasthenry", "power-integrity", "signal-integrity",
+    "ir-drop", "thermal", "impedance", "clearance", "keepout", "emi",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dependencies = ["numpy>=1.24", "scipy>=1.10", "shapely>=2.0", "matplotlib>=3.7"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
 peec = ["pypeec>=5.8"]
+
+[project.urls]
+Homepage = "https://github.com/aqsnyder/kicad-physics"
+Repository = "https://github.com/aqsnyder/kicad-physics"
+Issues = "https://github.com/aqsnyder/kicad-physics/issues"
+Documentation = "https://github.com/aqsnyder/kicad-physics#readme"
+Changelog = "https://github.com/aqsnyder/kicad-physics/blob/main/CHANGELOG.md"
 
 [project.scripts]
 kicad-physics = "kicad_physics.cli:main"

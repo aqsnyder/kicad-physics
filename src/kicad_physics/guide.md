@@ -25,8 +25,8 @@ For a person or an agent working on a KiCad board. `kicad-physics guide` prints 
   `kicad-cli pcb drc --format json -o drc.json BOARD.kicad_pcb`, then `--drc drc.json`. A net that
   KiCad calls connected and the self-test calls split is a reader gap: don't use results on that net.
 - **Read the reader notes.** A line `not read: N ...` names copper the tool did not take in (shapes
-  drawn inside footprints, for one). If the loop you are studying runs through such copper, its number
-  is wrong.
+  drawn inside footprints, for one) or, where it says `read with` or `read as`, took in a simpler form.
+  If the loop you are studying runs through such copper, its number is wrong.
 - **Read the notes on each loop.** `margin raised` is harmless: the box grew to hold the copper that
   closes the loop. `neck(s) ... bridged with a single bar` and `connection(s) to a pour ... modelled as
   a single bar` mean the number rests on an approximation there. Set a smaller `mesh` for that loop
@@ -278,7 +278,7 @@ key changes meaning or goes away.
 | `board.sha256`, `board.git` | the board file the record was made from |
 | `sidecar.sha256` | the sidecar file it was made from |
 | `selftest.split[]` | nets in more than one piece: `net`, `pieces` (pads in each piece), `unrouted` (`null` means unexplained) |
-| `selftest.notes[]` | what the reader did not read |
+| `selftest.notes[]` | what the reader did not read, or read in a simpler form |
 | `loops[]` | per loop: `name`, `status` (`ok`, `over`, `open`, `error`), `L_nH`, `R_mOhm`, `area_mm2` (the area the current encloses, with `area_flat_mm2` on the board's layers and `area_standing_mm2` between them), `max_nH`, `max_overshoot_V`, `max_dBuV_m`, `over[]`, `notes[]`, `margin_mm`, `mesh_mm`, `margin_check` (`margin_mm`, `L_nH`, `moved_pct`, `area_mm2`, `area_moved_pct`: the solve in the wider box; or `margin_mm` and `error` when that solve failed), `cross_check` with `--cross-check` (`solver`, `L_nH`, `R_mOhm`, `apart_pct`, `voxel_mm`, `voxels`, `grid`, `notes[]`, or `error`), `plot`, `model` |
 | `loops[].switching` | when the loop gives `current_A`: the entries given (`current_A`, `edge_ns`, `node_pF`, `switch_kHz`) and `energy_nJ`, `loss_mW`, `spike_V` (L × dI/dt), `ring_MHz`, `ring_ohm`, `overshoot_V`, and with `edge_ns` and `switch_kHz` what the loop radiates by itself at 3 m: `field_dBuV_m`, `field_uV_m` (rms, the most any harmonic radiates) and `field_from_MHz` (where that level is reached) |
 | `rails[]` | per rail: `name`, `status` (`ok`, `over`, `open`, `error`), `net`, `current_A`, `drop_mV` (the largest load's), `R_mOhm` (one current only), `loss_mW`, `peak_A_mm2` with `peak_at` (`layer`, `x`, `y`), `via_max_A` with `via_at`, `vias[]` (the five largest: `x`, `y`, `hole_mm`, `A`), `vias_carrying`, `loads[]` (`pads`, `A`, `drop_mV`), `shares.from[]` and `shares.to[]` (`pad`, `A`: how the current divides between pads), `mesh_mm`, `mesh_check` (`mesh_mm`, `drop_mV`, `moved_pct`), `temp_C`, `plating_um`, the limits that were set, `over[]`, `notes[]`, `detail` (why, when `open` or `error`), `plot` |

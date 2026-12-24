@@ -11,8 +11,9 @@ from kicad_physics.checks import rail, thermal
 from kicad_physics.geometry import Copper
 from kicad_physics.solvers import dc, heat
 
-from boards import (X0, Y0, edge_circle, edge_rect, islands_side_by_side, pad, pad_over_a_plane, pcb, pour,
-                    pour_over_pour, round_pad_in_a_wide_plane, strip_heated_at_one_end, track_with_two_loads)
+from boards import (X0, Y0, edge_circle, edge_rect, islands_side_by_side, pad, pad_over_a_plane, pcb, pcb4,
+                    plane_with_a_hole, pour, pour_over_pour, round_pad_in_a_wide_plane, strip_heated_at_one_end,
+                    track_with_two_loads, unused_lands_off)
 
 H = 10e-6               # W/(mm2 K): still air
 K = heat.K_COPPER
@@ -134,6 +135,16 @@ def test_a_metal_core_nobody_described_is_assumed_and_said(tmp_path):
     assert [s.kz for s in sv.model.gaps[0]] == [0.150] and not assumed(named)     # named as a material: taken as said
 
 
+def test_a_pad_heats_its_hole_alone_on_a_layer_where_it_has_no_land(tmp_path):
+    plated = pad("P1", 110, 110, "A", 2, 2, drill=1).replace("(drill 1)", f"(drill 1) {unused_lands_off()}")
+    b = load(tmp_path, pcb4(plated, plane_with_a_hole("GND", "In1.Cu", (109.3, 109.3, 110.7, 110.7))))
+    model = heat.Model(b, Copper(b), 0.25, heat.sheets(b, Copper(b)))
+    heated = [0.0] * 4
+    for node, mm2 in model.pad(b.pad("P1", "1")):
+        heated[model.on[node]] += mm2
+    assert heated == pytest.approx([4, math.pi / 4, math.pi / 4, 4], rel=0.01)
+
+
 def test_the_outline_leaves_out_a_cut_out_and_a_board_without_one_says_so(tmp_path):
     text = pcb(edge_rect(100, 100, 140, 130), edge_circle(120, 115, 5), pad("P1", 105, 105, "A", 2, 2))
     b, res, sv = solve(tmp_path, text, {"P1": 0.01})
@@ -141,6 +152,18 @@ def test_the_outline_leaves_out_a_cut_out_and_a_board_without_one_says_so(tmp_pa
     assert sv.model.board_mm2.sum() == pytest.approx(sv.model.outline.area, rel=1e-6) and not res["notes"]
     _, bare, _ = solve(tmp_path, pcb(pad("P1", 105, 105, "A", 2, 2)), {"P1": 0.01})
     assert "no closed outline" in bare["notes"][0]
+
+
+def test_the_outline_closes_over_the_gaps_that_kicad_closes(tmp_path):
+    def area(*ends):
+        lines = [f'(gr_line (start {a}) (end {b}) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))' for a, b in ends]
+        shape = heat.outline(load(tmp_path, pcb(*lines)))
+        return shape and round(shape.area, 1)
+    corner = [("100 100", "120 100"), ("120 100", "120 110"), ("120 110", "100 110")]
+    assert area(*corner, ("99.991 110", "99.991 100")) == 200.0
+    assert area(*corner, ("99.988 110", "99.988 100")) is None
+    tiny = [(f"{100 + 0.004 * k:g} 100", f"{100.004 + 0.004 * k:g} 100") for k in range(20)]      # ends that do meet
+    assert area(*tiny, ("100.08 100", "120 100"), *corner[1:], ("100 110", "100 100")) == 200.0
 
 
 def test_the_stack_up_gives_the_sheets_and_a_material_can_be_named(tmp_path):
@@ -153,6 +176,28 @@ def test_the_stack_up_gives_the_sheets_and_a_material_can_be_named(tmp_path):
     assert [(s.name, s.d, s.kz) for s in gaps[0]] == [("dielectric 1", 0.2, heat.K_LAMINATE), ("dielectric 2", 1.0, 0.6e-3)]
     gaps = heat.sheets(b, Copper(b), kz=0.3e-3, kxy=0.8e-3)
     assert gaps[0][0].kxy == 0.8e-3 and gaps[0][0].kz == 0.3e-3
+
+
+def two_sheets(second="FR4"):
+    """A 20 mm board whose one dielectric is pressed from a sheet of 0.1 mm and one of 1.5 mm."""
+    text = pour_over_pour(side=20.0, core="FR4")
+    return text.replace('(thickness 1.6) (material "FR4")',
+                        f'(thickness 0.1) (material "FR4") addsublayer (thickness 1.5) (material "{second}")')
+
+
+@pytest.mark.parametrize("named, k", [({"dielectric 1": 5.0}, [5.0, 5.0]), ({"Dielectric 1, sheet 2": 5.0}, [0.3, 5.0]),
+                                      ({"dielectric 1": 5.0, "PP": 2.0}, [5.0, 2.0])])
+def test_the_name_of_a_layer_stands_for_all_of_its_sheets(tmp_path, named, k):
+    _, _, sv = solve(tmp_path, two_sheets("PP"), {"P1": 0.5}, settings={"materials": named})
+    assert [(s.name, s.d) for s in sv.model.gaps[0]] == [("dielectric 1, sheet 1", 0.1), ("dielectric 1, sheet 2", 1.5)]
+    assert [s.kz * 1e3 for s in sv.model.gaps[0]] == pytest.approx(k)
+
+
+@pytest.mark.parametrize("second, settings", [("FR4", {"metal_core": {}}), ("Aluminum", {}),
+                                              ("FR4", {"metal_core": {"layer": "dielectric 1"}})])
+def test_a_metal_core_is_all_the_sheets_of_its_layer(tmp_path, second, settings):
+    _, _, sv = solve(tmp_path, two_sheets(second), {"P1": 0.5}, settings=settings)
+    assert [(s.name, round(s.d, 3)) for s in sv.model.gaps[0]] == [("insulation", 0.1), ("dielectric 1", 1.5)]
 
 
 # ---- the case: where the watts go, and the limits

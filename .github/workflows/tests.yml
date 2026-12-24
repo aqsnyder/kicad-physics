@@ -7,16 +7,54 @@ permissions:
   contents: read
 jobs:
   tests:
+    name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - run: pip install -e ".[test]"
       - run: kicad-physics fasthenry
       - name: PyPEEC, the solver alone (its viewers pull in VTK and Qt)
         run: |
           pip install --no-deps "pypeec>=5.8"
           pip install scilogger scisave joblib
-      - run: pytest -q
+      - run: pytest -q -rs          # tests/test_kicad.py skips itself here: these runners have no KiCad
+
+  kicad:
+    name: KiCad ${{ matrix.kicad }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Move the last tag to "11.0" when KiCad 11 is released.
+        kicad: ["9.0", "10.0", "11.0.0-rc1"]
+    container:
+      image: kicad/kicad:${{ matrix.kicad }}
+      options: --user root
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The tests fail here, instead of skipping, when they find no kicad-cli or no demo boards.
+      KICAD_PHYSICS_REQUIRE_KICAD: "1"
+    steps:
+      - name: Tools the KiCad image lacks
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends git python3-venv python3-pip ca-certificates
+          kicad-cli version
+      - uses: actions/checkout@v7
+      - name: Install
+        run: |
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install ".[test]"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: The reader and the checks against this KiCad
+        run: python -m pytest -q -rs tests/test_kicad.py

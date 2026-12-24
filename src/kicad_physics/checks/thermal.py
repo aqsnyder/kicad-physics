@@ -48,13 +48,15 @@ def _stack(board, copper, cfg):
     mc = t.get("metal_core")
     dielectrics = [e for e in board.stack if e["name"] not in board.copper and (e.get("thickness") or 0) > 0]
     metal = [e for e in dielectrics if any(w in str(e.get("material") or "").lower() for w in ("alumin", "metal"))
-             and str(e.get("material") or "").lower() not in named and e["name"].lower() not in named]
+             and not named & {str(e.get("material") or "").lower(), e["name"].lower(), e["layer"].lower()}]
     if mc is not None or metal:
         mc = mc or {}
-        layer = mc.get("layer") or (metal[0]["name"] if metal else dielectrics[0]["name"] if len(dielectrics) == 1 else None)
-        if layer is None or layer not in [e["name"] for e in dielectrics]:
+        whole = {e["layer"] for e in dielectrics}
+        names = sorted(whole | {e["name"] for e in dielectrics})
+        layer = mc.get("layer") or (metal[0]["layer"] if metal else names[0] if len(whole) == 1 else None)
+        if layer not in names:
             raise ThermalError("[thermal.metal_core] needs `layer`: the name of the stack-up layer that is the metal "
-                               f"({', '.join(repr(e['name']) for e in dielectrics) or 'the board file has no stack-up'})")
+                               f"({', '.join(map(repr, names)) or 'the board file has no stack-up'})")
         core = {"layer": layer, "k": float(mc.get("W_mK", METAL_K)) * 1e-3,
                 "insulation_mm": float(mc.get("insulation_um", INSULATION_UM)) / 1000,
                 "insulation_k": float(mc.get("insulation_W_mK", INSULATION_K)) * 1e-3}
