@@ -9,6 +9,8 @@ from kicad_physics.geometry import Copper
 
 from boards import layer_change, part, track_over_a_hole, track_over_two_pours
 
+pytestmark = pytest.mark.usefixtures("each_kicad")
+
 
 def screen(tmp_path, text, **table):
     p = tmp_path / "t.kicad_pcb"

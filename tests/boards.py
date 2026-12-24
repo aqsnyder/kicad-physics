@@ -1,9 +1,14 @@
-"""Tiny hand-written boards for the tests."""
+"""Tiny hand-written boards for the tests, in the format of KiCad 10. `saved_by` turns one into the format of KiCad 9
+or 11."""
 import math
+
+from kicad_physics.sexpr import Q, find, findall, parse, val
+
+FORMATS = {9: "20241229", 10: "20260206", 11: "20261031"}       # the format each KiCad saves a board in
 
 
 def pcb(*items, thickness=1.0):
-    return ('(kicad_pcb (version 20241229) (generator "test")\n (general (thickness %g))\n'
+    return ('(kicad_pcb (version 20260206) (generator "test")\n (general (thickness %g))\n'
             ' (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n' % thickness) + "\n".join(items) + "\n)\n"
 
 
@@ -48,7 +53,7 @@ def poured(net, layer, *outlines):
 
 
 def drawn(net, layer, points, width=0.0, fill=True):
-    """Copper drawn as a graphic polygon and given a net, as KiCad 9 and 10 allow."""
+    """Copper drawn as a graphic polygon and given a net, as KiCad 9 and newer allow."""
     return (f' (gr_poly {_pts(points)} (stroke (width {width}) (type solid)) (fill {"yes" if fill else "no"})'
             f' (layer "{layer}") (net "{net}"))')
 
@@ -286,13 +291,21 @@ def islands_side_by_side(gap=0.2):
 
 def pcb4(*items):
     """A four-layer board: F.Cu, In1.Cu, In2.Cu, B.Cu."""
-    return ('(kicad_pcb (version 20241229) (generator "test")\n (general (thickness 1.6))\n'
+    return ('(kicad_pcb (version 20260206) (generator "test")\n (general (thickness 1.6))\n'
             ' (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))\n'
             + "\n".join(items) + "\n)\n")
 
 
-def via_between(net, x, y, top="F.Cu", bottom="B.Cu", size=0.6, drill=0.3):
-    return f' (via (at {x} {y}) (size {size}) (drill {drill}) (layers "{top}" "{bottom}") (net "{net}"))'
+def via_between(net, x, y, top="F.Cu", bottom="B.Cu", size=0.6, drill=0.3, more=""):
+    """`more` can be one of the settings below."""
+    return f' (via (at {x} {y}) (size {size}) (drill {drill}) (layers "{top}" "{bottom}") {more} (net "{net}"))'
+
+
+def unused_lands_off(ends=True, poured=()):
+    """The setting of a via or a plated hole that has no land where nothing joins it: `ends` keeps the first and the
+    last, `poured` names the layers on which KiCad found that a pour joins it."""
+    return (f'(remove_unused_layers yes) (keep_end_layers {"yes" if ends else "no"}) (zone_layer_connections'
+            + "".join(f' "{layer}"' for layer in poured) + ")")
 
 
 def plane_with_a_hole(net, layer, hole, x0=100, y0=100, x1=140, y1=120):
@@ -461,3 +474,50 @@ def out_and_back_beside(reach=8.0, w=0.3):
                part("J2", x + 3, y, [("1", 0, 0, "C"), ("2", 0, 1.0, "D")]),
                track("C", x, y, x, y - 3, w), track("C", x, y - 3, x + 3, y - 3, w), track("C", x + 3, y - 3, x + 3, y, w),
                track("D", x, y + 1.0, x + 3, y + 1.0, w))
+
+
+# ---- the same board as another KiCad saves it
+
+def dump(node):
+    """The text of a parsed S-expression."""
+    if isinstance(node, list):
+        return "(" + " ".join(map(dump, node)) + ")"
+    return '"' + node.replace("\\", "\\\\").replace('"', '\\"') + '"' if isinstance(node, Q) else str(node)
+
+
+def nodes(node):
+    """The node and every node inside it."""
+    yield node
+    for c in node:
+        if isinstance(c, list):
+            yield from nodes(c)
+
+
+def saved_by(text, kicad):
+    """The text of a board made here as KiCad 9, 10 or 11 saves it: 9 numbers the nets, 11 gives a footprint a
+    (transform ...) and keeps its rule areas in the footprint's own frame."""
+    root = parse(text)
+    if val(root, "version") != FORMATS[10]:
+        return text
+    find(root, "version")[1] = FORMATS[kicad]
+    if kicad == 9:
+        number = {"": "0"}
+        for n in list(nodes(root)):
+            net = find(n, "net")
+            if net is not None:
+                name, no = net[1], number.setdefault(net[1], str(len(number)))
+                net[1:] = [no, name] if n[0] == "pad" else [no]
+                if n[0] == "zone":
+                    n.insert(n.index(net) + 1, ["net_name", name])
+        at = root.index(find(root, "layers")) + 1
+        root[at:at] = [["net", no, Q(name)] for name, no in number.items()]
+    if kicad == 11:
+        for fp in findall(root, "footprint"):
+            at = find(fp, "at")
+            x, y, angle = (*map(float, at[1:]), 0.0)[:3]
+            at[:] = ["transform", ["translate", *at[1:3]], ["rotate", angle], ["scale", 1, 1]]
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            for xy in (n for zone in findall(fp, "zone") for n in nodes(zone) if n[0] == "xy"):
+                dx, dy = float(xy[1]) - x, float(xy[2]) - y
+                xy[1:] = dx * c - dy * s, dx * s + dy * c
+    return dump(root)

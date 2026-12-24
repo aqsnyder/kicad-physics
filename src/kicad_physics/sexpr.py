@@ -18,6 +18,8 @@ def parse(text):
             stack.append(cur)
             cur = []
         elif t == ")":
+            if not stack:
+                raise ValueError("unbalanced parentheses")
             done = cur
             cur = stack.pop()
             cur.append(done)

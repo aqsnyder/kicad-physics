@@ -9,6 +9,8 @@ from kicad_physics.sexpr import parse
 from boards import (pad_on_a_finger, part, pcb, rectangle_loop, trace_over_pinched_plane, trace_with_a_far_return,
                     track)
 
+pytestmark = pytest.mark.usefixtures("each_kicad")
+
 
 def write(tmp_path, text):
     p = tmp_path / "t.kicad_pcb"

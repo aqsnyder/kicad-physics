@@ -599,7 +599,7 @@ def _reach(o):
     """Half the largest extent of a pad or via, for a first cut by bounding box."""
     if hasattr(o, "polys"):
         r = math.hypot(o.w, o.h) / 2
-        for p in o.polys:
+        for p in [*o.polys, *(q for q, _ in o.lines)]:
             r = max(r, max(math.hypot(x - o.x, y - o.y) for x, y in p))
         return r
     return o.size / 2

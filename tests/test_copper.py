@@ -1,11 +1,15 @@
 """The reader and the exact copper check: what counts as copper, and what joins what."""
 import json
 
+import pytest
+
 from kicad_physics import board, cli
 from kicad_physics.checks import selftest
 from kicad_physics.geometry import Copper
 
 from boards import custom_part, drawn, part, pcb, rectangle_loop, track, via
+
+pytestmark = pytest.mark.usefixtures("each_kicad")
 
 
 def load(tmp_path, *items):

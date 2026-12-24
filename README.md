@@ -58,7 +58,8 @@ kicad-physics fasthenry       # builds the loop solver into ~/.local/bin (or the
 ```
 
 Python 3.11 or newer, with numpy, scipy, shapely and matplotlib (pip installs them). No KiCad install
-is needed: only the board file is read. Boards saved by KiCad 9 and 10 are read.
+is needed: only the board file is read. Boards saved by KiCad 9, 10 and 11 are read (tested with 9.0.9,
+10.0.9 and 11.0.0 RC1).
 
 The loop check needs FastHenry, which isn't on PyPI or in the distro repositories and which this
 project does not ship (see [Licence](#licence)). `kicad-physics fasthenry` clones it at a pinned commit
@@ -122,19 +123,29 @@ Without KiCad to hand, list the nets you know are open under `[selftest] unroute
 
 What the reader takes as copper:
 
-- pads: rectangle, rounded rectangle, circle, oval, and custom pads with their polygons (a trapezoid
-  or chamfered pad is read as its whole rectangle);
+- pads: rectangle, rounded rectangle, circle, oval, and custom pads with all the shapes drawn in
+  them, at the size a scaled footprint gives them (KiCad 11). KiCad 11.0.0 RC1 scales a custom pad of
+  such a footprint twice in its Gerbers, which the reader does not copy. A mounting hole with no copper
+  round it is not copper;
 - tracks and arcs, including tracks whose solder mask is opened;
-- vias and through-hole pads, which join the layers they span;
+- vias and through-hole pads, which join the layers they span. Where KiCad leaves out a land because
+  nothing joins the hole on that layer, only the wall of the hole is copper (KiCad 11 leaves out a few
+  more than 9 and 10 where vias or plated pads touch each other, and those are read with their lands);
 - the filled copper of zones, as saved in the board (fill the zones and save before running);
-- shapes drawn on a copper layer: filled ones are copper all over, outlines and lines are copper as
-  wide as their stroke;
+- shapes drawn on a copper layer, rounded rectangles and KiCad 11's ellipses among them: filled ones
+  are copper all over, outlines and lines are copper as wide as their stroke;
 - pours and drawn shapes with no net, as copper that belongs to no net: it joins nothing, but it
   carries heat and other copper has to keep its distance from it.
 
-What it does not read yet is counted and listed in the result and in the study record: copper shapes
-drawn inside footprints (antennas, net ties), the line and arc parts of
-custom pads, trapezoid and chamfered pads, and per-layer pad stacks (read with their top-layer shape).
+These it does not read yet, or reads in a simpler form. It counts the ones on your board and lists them
+in the result and in the study record:
+
+- not read: copper shapes drawn inside footprints (antennas, net ties), texts, dimensions, tables and
+  barcodes on copper layers, and the arrows and other endings KiCad 11 can put on a line;
+- read in a simpler form: trapezoid and chamfered pads (their whole rectangle), pads and vias with a
+  shape for each layer (the top layer's), backdrilled, counterbored and countersunk holes (with the
+  copper that the wider drill takes away), through-hole pads whose hole is off their middle (the hole in
+  the middle) and hatched shapes (solid copper).
 
 ## Loop inductance
 
@@ -680,8 +691,8 @@ the sidecar file:
 
 ```toml
 [thermal.metal_core]
-layer = "dielectric 1"       # the stack-up layer that is the metal (found by itself when its
-                             # material is named for aluminium)
+layer = "dielectric 1"       # the stack-up layer that is the metal, with all its sheets (found by
+                             # itself when its material is named for aluminium)
 W_mK = 150                   # the metal
 insulation_um = 100          # the layer between the copper and the metal
 insulation_W_mK = 2.0
@@ -689,7 +700,8 @@ insulation_W_mK = 2.0
 
 Where the stack-up names a material as aluminium and the table is missing, these values are assumed
 and the result carries a note that says so. Any other material can be given a conductivity of its own:
-`materials = { "Rogers 4350B" = 0.69 }` in `[thermal]`, by the material's or the layer's name.
+`materials = { "Rogers 4350B" = 0.69 }` in `[thermal]`, by the material's or the layer's name. The name
+of a layer pressed from several sheets stands for all of them; one of them is `"dielectric 1, sheet 2"`.
 
 ### What is modelled, and what isn't
 
@@ -1034,12 +1046,15 @@ two voltages besides zero, and with net names that carry slashes, braces and spa
 reported the same places as the check, each with the same spacing asked and the same gap measured.
 The same comparison on two real boards, a single-layer one in KiCad 9.0.8 and a six-layer one in
 KiCad 10.0.7 with its project's own rules above the generated ones, gave the same places and gaps
-within 0.001 mm. A zone refilled by KiCad 10.0.7 with the rules in place kept 0.8 mm from a 400 V
-track and 1.5 mm from its pad, where it had filled to 0.2 mm without them.
+within 0.001 mm. KiCad 9.0.9, 10.0.9 and 11.0.0 RC1, each given the same made board with the same
+rules, reported the same places as each other and as the check. A zone refilled by KiCad 10.0.7 with
+the rules in place kept 0.8 mm from a 400 V track and 1.5 mm from its pad, where it had filled to
+0.2 mm without them.
 
 To repeat it on your board, run `kicad-cli pcb drc --all-track-errors`: without that option KiCad
-reports one clearance error for each track, and it stops counting at 499 of them. KiCad is not run
-by the tests; `tests/test_clearance.py` holds the check to gaps drawn at known distances.
+reports one clearance error for each track, and it stops counting at 499 of them.
+`tests/test_clearance.py` holds the check to gaps drawn at known distances, and `tests/test_kicad.py`
+makes the comparison with KiCad on a smaller board wherever there is a `kicad-cli`.
 
 ## Keep-outs
 
@@ -1232,7 +1247,7 @@ error, so the output can be piped into a file or a CI summary.
 - run: kicad-physics fasthenry
 - run: kicad-physics all hw/my-board/my-board.kicad_pcb --out physics | tee -a "$GITHUB_STEP_SUMMARY"
   shell: bash        # bash runs with pipefail, so the step fails when a check does
-- uses: actions/upload-artifact@v4
+- uses: actions/upload-artifact@v7
   if: always()
   with:
     name: physics-study-records
@@ -1267,6 +1282,11 @@ pytest
 ```
 
 The tests draw their own small boards (`tests/boards.py`); no board files are kept in the repository.
+The tests of the reader, the self-test, the return paths, the clearances and the keep-outs run on each
+board three times, as KiCad 9, 10 and 11 save it. `tests/test_kicad.py` compares the reader, the
+self-test and the clearance rules with KiCad itself, on its demo boards and on boards made here. It
+needs a `kicad-cli` of KiCad 9, 10 or 11 on `PATH` (or named in `KICAD_CLI`) and skips itself without
+one; CI runs it in KiCad's own images. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 

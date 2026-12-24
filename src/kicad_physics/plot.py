@@ -427,7 +427,7 @@ def rail(board, copper, sv, result, path):
             ends_here += list(taps_here.items())
             for kind, here in ends_here:
                 for p in here:
-                    sk, r = pad_skel(p)
+                    sk, r = pad_skel(p, layer)
                     g = sk.buffer(r, quad_segs=8) if r > 0 else sk
                     ax.add_patch(PathPatch(_path(g), facecolor="none", edgecolor=INK, linewidth=0.9, zorder=5,
                                            linestyle=(0, (2.5, 1.5)) if kind.startswith("tap ") else "solid"))
@@ -598,7 +598,7 @@ def heat(board, sv, result, path):
         for label, pads, watts in sv.sources:
             here = [q for q in pads if layer in q.layers]
             for q in here:
-                sk, r = pad_skel(q)
+                sk, r = pad_skel(q, layer)
                 g = sk.buffer(r, quad_segs=8) if r > 0 else sk
                 ax.add_patch(PathPatch(_path(g), facecolor="none", edgecolor=INK, linewidth=0.8, zorder=5))
             if here and (label, pads, watts) in named and not any(c.drill for c in here if li != layers[0]):

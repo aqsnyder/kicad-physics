@@ -17,6 +17,7 @@ of each node over the air follows from one sparse solve. Lengths are in mm, so c
 W/(mm K) and a face's heat transfer in W/(mm2 K).
 """
 import math
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,6 +30,7 @@ from .dc import barrel_area
 
 K_COPPER = 0.390            # W/(mm K)
 K_LAMINATE = 0.3e-3         # W/(mm K): FR-4, through its thickness
+CHAIN = 0.01                # mm: KiCad closes a board outline over gaps narrower than this
 
 
 class HeatError(Exception):
@@ -48,29 +50,32 @@ def sheets(board, copper, kz=K_LAMINATE, kxy=None, materials=None, core=None):
     """The sheets between each copper layer and the next, top to bottom, from the board's stack-up: a list
     of lists of Slab, one list per gap.
 
-    Every dielectric of the stack-up is one sheet with the laminate's conductivity (`kz` through it, `kxy`
-    along it), unless `materials` names its material or its layer name with a conductivity of its own
-    (W/(mm K), the same in every direction). `core`, for a metal-core board, names one of them as the metal:
-    {"layer", "k", "insulation_mm", "insulation_k"}; it becomes a sheet of metal with a sheet of insulation
-    between it and each copper layer that has copper. Where the file has no stack-up, the gap between two
-    layers is one sheet of laminate."""
+    Every dielectric of the stack-up, and every sheet of one pressed from several, is one sheet with the
+    laminate's conductivity (`kz` through it, `kxy` along it), unless `materials` names its material, the
+    sheet or its layer with a conductivity of its own (W/(mm K), the same in every direction). `core`, for a
+    metal-core board, names a layer (all its sheets together) or one sheet as the metal: {"layer", "k",
+    "insulation_mm", "insulation_k"}; it becomes a sheet of metal with a sheet of insulation between it and
+    each copper layer that has copper. Where the file has no stack-up, the gap between two layers is one sheet
+    of laminate."""
     kxy = kz if kxy is None else kxy
     materials = {str(k).lower(): v for k, v in (materials or {}).items()}
     layers = board.copper
     gaps = [[] for _ in layers[:-1]]
     i = None
+    whole = [e for e in board.stack if core and core["layer"] in (e["name"], e["layer"]) and e["thickness"] > 0]
     for e in board.stack:
         if e["name"] in layers:
             i = layers.index(e["name"])
-        elif i is not None and i < len(gaps) and (e.get("thickness") or 0) > 0:
-            k = materials.get(str(e.get("material") or "").lower(), materials.get(str(e["name"]).lower()))
-            if core and e["name"] == core["layer"]:
+        elif i is not None and i < len(gaps) and e["thickness"] > 0 and e not in whole[1:]:
+            k = next((materials[n] for n in (str(e.get("material") or "").lower(), e["name"].lower(), e["layer"].lower())
+                      if n in materials), None)
+            if e in whole:
                 ins = Slab("insulation", core["insulation_mm"], core["insulation_k"], core["insulation_k"])
                 sides = [copper.has(layers[i]), copper.has(layers[i + 1])]
-                metal = e["thickness"] - sum(sides) * ins.d
+                metal = sum(q["thickness"] for q in whole) - sum(sides) * ins.d
                 if metal <= 0:
-                    raise HeatError(f"the insulation of the metal core is thicker than {e['name']} itself")
-                gaps[i] += ([ins] if sides[0] else []) + [Slab(e["name"], metal, core["k"], core["k"])] + (
+                    raise HeatError(f"the insulation of the metal core is thicker than {core['layer']} itself")
+                gaps[i] += ([ins] if sides[0] else []) + [Slab(core["layer"], metal, core["k"], core["k"])] + (
                     [ins] if sides[1] else [])
             else:
                 gaps[i].append(Slab(e["name"], e["thickness"], kz if k is None else k, kxy if k is None else k))
@@ -114,8 +119,17 @@ def layer_copper(copper, layer):
 
 def outline(board):
     """The board as a shape, from the lines on Edge.Cuts: what lies inside an odd number of their rings
-    (so a cut-out is out, and an island left inside a cut-out is in). None if the lines close no ring."""
-    lines = [LineString([(round(x, 4), round(y, 4)) for x, y in pts]) for pts in board.edge if len(pts) >= 2]
+    (so a cut-out is out, and an island left inside a cut-out is in). None if the lines close no ring. Loose
+    ends that nearly meet are taken to meet, as KiCad takes them."""
+    from scipy.spatial import cKDTree
+    lines = [[(round(x, 4), round(y, 4)) for x, y in pts] for pts in board.edge if len(pts) >= 2]
+    count = Counter(pts[k] for pts in lines for k in (0, -1))
+    loose, meet = [p for p, n in count.items() if n == 1], {}
+    near = cKDTree(loose).query_pairs(CHAIN) if loose else ()
+    for p, q in sorted(((loose[i], loose[j]) for i, j in near), key=lambda e: math.dist(*e)):
+        if p not in meet and q not in meet:
+            meet[p] = meet[q] = p
+    lines = [LineString([meet.get(pts[0], pts[0]), *pts[1:-1], meet.get(pts[-1], pts[-1])]) for pts in lines]
     lines = [ln for ln in lines if ln.length > 0]
     if not lines:
         return None
@@ -245,11 +259,11 @@ class Model:
 
     def pad(self, pad):
         """[(node, mm2)] of the copper a pad's heat goes into: the pad's own, on each layer it is on."""
-        sk, r = pad_skel(pad)
-        shape = sk.buffer(r, quad_segs=8) if r > 0 else sk
         out = []
         for layer in pad.layers:
             if layer in self.b.copper:
+                sk, r = pad_skel(pad, layer)
+                shape = sk.buffer(r, quad_segs=8) if r > 0 else sk
                 li = self.b.copper.index(layer)
                 got = self.under(li, shape)
                 if not got and self.at(li, pad.x, pad.y) is not None:
